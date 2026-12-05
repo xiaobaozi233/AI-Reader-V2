@@ -22,6 +22,7 @@ from src.api.routes import (
     graph,
     map,
     novels,
+    person_reviews,
     prescan,
     scenes,
     series_bible,
@@ -192,6 +193,7 @@ app.include_router(annotations.router)
 app.include_router(annotations.annotation_router)
 app.include_router(entities.router)
 app.include_router(entity_overrides.router)
+app.include_router(person_reviews.router)
 app.include_router(graph.router)
 app.include_router(map.router)
 app.include_router(timeline.router)

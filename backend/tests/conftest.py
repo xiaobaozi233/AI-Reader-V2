@@ -173,6 +173,7 @@ _CONNECTION_MODULES = (
     "src.services.alias_resolver",
     "src.services.backup_service",
     "src.services.export_service",
+    "src.services.person_review",
     "src.services.visualization_service",
 )
 

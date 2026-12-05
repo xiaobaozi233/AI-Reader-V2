@@ -7,6 +7,7 @@ import { novelPath } from "@/lib/novelPaths"
 import type { HierarchyRebuildResult } from "@/api/types"
 import { useEntityCardStore } from "@/stores/entityCardStore"
 import { EntityCardDrawer } from "@/components/entity-cards/EntityCardDrawer"
+import { PersonReview } from "@/components/encyclopedia/PersonReview"
 import { MyEditsPanel } from "@/components/shared/MyEditsPanel"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -111,6 +112,7 @@ export default function EncyclopediaPage() {
   const [conceptEditValue, setConceptEditValue] = useState("")
   const [conceptEditBusy, setConceptEditBusy] = useState(false)
   const entityEditRevision = useEntityCardStore((s) => s.reloadNonce)
+  const [personReviewOpen, setPersonReviewOpen] = useState(false)
   const [refreshKey, setRefreshKey] = useState(0)
   const [expandedNodes, setExpandedNodes] = useState<Set<string>>(new Set())
   const [rebuilding, setRebuilding] = useState(false)
@@ -386,6 +388,7 @@ export default function EncyclopediaPage() {
         <div ref={listContainerRef} className="flex-1 overflow-auto">
           {/* Sort controls */}
           <div className={cn("flex items-center gap-2 border-b px-4 py-2 sticky top-0 bg-background z-10", (activeCategory === "__worldview__" || activeCategory === "__myedits__") && "hidden")}>
+            {activeCategory === "person" && <Button size="xs" variant="outline" onClick={() => setPersonReviewOpen(true)}>AI 校对人物</Button>}
             <span className="text-xs text-muted-foreground">排序</span>
             <Button
               variant={sortBy === "name" ? "default" : "outline"}
@@ -811,6 +814,8 @@ export default function EncyclopediaPage() {
         )}
       </div>
 
+      {personReviewOpen && novelId && <PersonReview key={novelId} novelId={novelId} onClose={() => setPersonReviewOpen(false)}
+        onChanged={() => { setRefreshKey((k) => k + 1); useEntityCardStore.getState().refresh() }} />}
       {novelId && <EntityCardDrawer novelId={novelId} />}
 
       {/* Hierarchy changes preview Dialog */}

@@ -24,6 +24,8 @@ async def _load_concept_overrides(
         t = ov["override_type"]
         key = ov["override_key"]
         j = ov.get("override_json") or {}
+        if t == "entity_retype" and j.get("to") == "concept" and j.get("category"):
+            recategory.setdefault(key, j["category"])
         if t == "concept_rename" and j.get("to"):
             renames[key] = j["to"]
         elif t == "concept_recategory" and j.get("to"):
@@ -100,7 +102,7 @@ async def get_category_stats(novel_id: str) -> dict:
                 if target and target != etype:
                     names.discard(n)
                     if target == "concept":
-                        concepts.setdefault("其他", set()).add(n)
+                        concepts.setdefault(c_recat.get(canon, c_recat.get(n, "其他")), set()).add(n)
                     else:
                         buckets[target].add(n)
         for _cat, names in list(concepts.items()):
@@ -156,7 +158,7 @@ async def get_encyclopedia_entries(
         if category is None or category == effective_type:
             return True
         if effective_type == "concept":
-            return category == ("其他" if name in retype_r else concept_category)
+            return category == (c_recat.get(name, "其他") if name in retype_r else concept_category)
         return False
 
     # Collect entries with first chapter and definition
@@ -279,7 +281,7 @@ async def get_encyclopedia_entries(
             entry["variant_hint"] = hint
         if name in retype_r:
             target = retype_r[name]
-            entry.update(type=target, category="其他" if target == "concept" else target, edited=True)
+            entry.update(type=target, category=c_recat.get(name, "其他") if target == "concept" else target, edited=True)
 
     result = list(entries.values())
 
@@ -440,6 +442,16 @@ async def get_concept_detail(novel_id: str, name: str) -> dict | None:
                         "text": nc["definition"],
                     })
 
+    if concept_info is None and target == "concept":
+        # A corrected person has no original new_concepts row. Show its verified source.
+        from src.db.entity_override_store import load_overrides
+        edits = await load_overrides(novel_id)
+        correction = next((e["override_json"] for e in edits if e["override_type"] == "entity_retype"
+                           and e["override_key"] == orig), {})
+        excerpts = [{"chapter": e["chapter"], "text": e["text"]} for e in correction.get("evidence", [])]
+        if excerpts:
+            concept_info = {"name": display_name, "category": c_recat.get(orig, "其他"), "definition": "",
+                            "first_chapter": excerpts[0]["chapter"], "edited": True}
     if concept_info is None:
         return None
 

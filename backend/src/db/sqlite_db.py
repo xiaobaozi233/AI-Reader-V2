@@ -177,6 +177,18 @@ CREATE TABLE IF NOT EXISTS entity_overrides (
 
 CREATE INDEX IF NOT EXISTS idx_entity_overrides_novel ON entity_overrides(novel_id);
 
+CREATE TABLE IF NOT EXISTS person_reviews (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    novel_id TEXT NOT NULL REFERENCES novels(id) ON DELETE CASCADE,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    revision TEXT NOT NULL,
+    result TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'preview',
+    applied_count INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_person_reviews_novel ON person_reviews(novel_id, id);
+
 CREATE TABLE IF NOT EXISTS entity_dictionary (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     novel_id        TEXT NOT NULL REFERENCES novels(id) ON DELETE CASCADE,
