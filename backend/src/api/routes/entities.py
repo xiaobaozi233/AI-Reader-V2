@@ -3,7 +3,7 @@
 from fastapi import APIRouter, HTTPException, Query
 
 from src.db import novel_store
-from src.services import entity_aggregator
+from src.services import encyclopedia_service, entity_aggregator
 from src.services.alias_resolver import build_alias_map
 
 router = APIRouter(prefix="/api/novels/{novel_id}/entities", tags=["entities"])
@@ -62,14 +62,11 @@ async def get_entity(
         raise HTTPException(status_code=404, detail="实体已被隐藏")
     retype_target = expand_retype(alias_map, retype_ent).get(resolved_name)
 
-    # If type is provided, use it directly. Otherwise, detect from entity list.
-    entity_type = retype_target or type
-    if not entity_type:
-        entities = await entity_aggregator.get_all_entities(novel_id)
-        for e in entities:
-            if e.name == resolved_name:
-                entity_type = e.type
-                break
+    entry = await encyclopedia_service.get_primary_entry(novel_id, resolved_name)
+    # Unindexed names (e.g. virtual locations) can still open via a type hint.
+    entity_type = entry["type"] if entry else retype_target or type
+    if entry and entity_type == "concept":
+        return {**entry, "edit_status": "edited" if entry.get("edited") else ""}
 
     if not entity_type:
         raise HTTPException(status_code=404, detail="实体不存在")
@@ -85,4 +82,7 @@ async def get_entity(
     else:
         raise HTTPException(status_code=400, detail=f"不支持的实体类型: {entity_type}")
 
-    return profile.model_dump()
+    result = profile.model_dump()
+    if entry:
+        result["stats"].update(chapter_count=entry["chapter_count"], first_chapter=entry["first_chapter"])
+    return result

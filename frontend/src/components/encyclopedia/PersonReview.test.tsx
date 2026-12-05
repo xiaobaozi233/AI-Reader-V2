@@ -17,7 +17,7 @@ it("waits for evidence review and explicit selection before applying; allows bat
     return {
       id: 1, model: "review-model", provider: "test", status: "preview", scanned: 6, candidates: 2,
       suggestions: [
-        { name: "青石印", source: "location", target: "item", reason: "原文作为物品使用", evidence: [{ chapter: 30, start: 0, text: "他拾起青石印。" }] },
+        { name: "青石印", source: "location", source_types: ["person", "location"], target: "item", reason: "原文作为物品使用", evidence: [{ chapter: 30, start: 0, text: "他拾起青石印。" }] },
         { name: "白狼", target: "uncertain", reason: "称呼有歧义", evidence: [] },
       ],
     }
@@ -29,6 +29,7 @@ it("waits for evidence review and explicit selection before applying; allows bat
   expect(await screen.findByRole("link", { name: "第 30 章" })).toBeInTheDocument()
   expect(screen.getByRole("button", { name: "确认应用所选 0 条" })).toBeDisabled()
   expect(screen.getByRole("checkbox", { name: /青石印.*地点.*物品/ })).toBeEnabled()
+  expect(screen.getByText("章节分类冲突：人物、地点")).toBeInTheDocument()
   expect(screen.getByRole("checkbox", { name: /白狼/ })).toBeDisabled()
   fireEvent.click(screen.getByRole("checkbox", { name: /青石印/ }))
   expect(changed).not.toHaveBeenCalled()

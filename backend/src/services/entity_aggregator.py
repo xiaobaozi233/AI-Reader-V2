@@ -690,6 +690,14 @@ async def aggregate_org(novel_id: str, org_name: str) -> OrgProfile:
 # ── Entity List ───────────────────────────────────
 
 
+_TYPE_PRIORITY = {"person": 5, "org": 4, "location": 3, "item": 2, "concept": 1}
+
+
+def primary_type(chapters_by_type: dict[str, set[int]]) -> str:
+    """Each chapter casts at most one vote per type."""
+    return max(chapters_by_type, key=lambda t: (len(chapters_by_type[t]), _TYPE_PRIORITY[t]))
+
+
 async def get_all_entities(
     novel_id: str, *, apply_visibility: bool = True
 ) -> list[EntitySummary]:
@@ -756,21 +764,10 @@ async def get_all_entities(
     # ── Entity type voting: resolve cross-type conflicts ──
     # When the same canonical name appears as multiple types (e.g., 林黛玉 as
     # both person and item), keep only the type with the most chapter appearances.
-    _name_type_votes: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    chapters_by_name = defaultdict(dict)
     for (name, etype), chapters in entity_map.items():
-        _name_type_votes[name][etype] = len(chapters)
-
-    _name_winning_type: dict[str, str] = {}
-    # Type priority for tie-breaking: person > org > location > item > concept
-    _TYPE_PRIORITY = {"person": 5, "org": 4, "location": 3, "item": 2, "concept": 1}
-    for name, type_votes in _name_type_votes.items():
-        if len(type_votes) > 1:
-            # Pick type with most chapters; break ties by type priority
-            winner = max(
-                type_votes.items(),
-                key=lambda x: (x[1], _TYPE_PRIORITY.get(x[0], 0)),
-            )[0]
-            _name_winning_type[name] = winner
+        chapters_by_name[name][etype] = chapters
+    _name_winning_type = {name: primary_type(types) for name, types in chapters_by_name.items()}
 
     # ── Filter single-character entities ──
     # Non-person: always drop single-char (common nouns like 书/饭/茶)

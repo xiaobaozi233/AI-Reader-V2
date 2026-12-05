@@ -218,5 +218,9 @@ async def test_review_all_groups_with_original_evidence(api_client, monkeypatch)
         }
 
     assert await types() == targets
+    # Confirmed classifications stay protected even when the chapters conflict.
+    checked = (await client.post(BASE, json={"provider": "test", "model": "model"})).json()
+    assert checked["scanned"] == checked["candidates"] == 0
+    assert cloud.generate.await_count == 2
     assert (await client.post(path + "/undo")).json() == {"count": 5}
     assert await types() == sources

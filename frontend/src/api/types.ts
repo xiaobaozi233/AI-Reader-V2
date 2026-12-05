@@ -617,7 +617,16 @@ export interface OrgProfile {
   conflict?: boolean
 }
 
-export type EntityProfile = PersonProfile | LocationProfile | ItemProfile | OrgProfile
+export interface ConceptProfile {
+  name: string
+  type: "concept"
+  category: string
+  definition: string
+  edit_status?: string
+  conflict?: boolean
+}
+
+export type EntityProfile = PersonProfile | LocationProfile | ItemProfile | OrgProfile | ConceptProfile
 
 /** A user alias override record (manual merge/split) — backs the "我的修正" list. */
 export interface EntityOverride {

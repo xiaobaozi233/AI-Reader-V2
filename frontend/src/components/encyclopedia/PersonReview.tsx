@@ -136,9 +136,12 @@ export function PersonReview({ novelId, onClose, onChanged }: {
               {review.status === "preview" && <input type="checkbox" disabled={!!busy || s.target === "uncertain"}
                 checked={selection.includes(s.name)} onChange={(e) => setSelection((old) =>
                   e.target.checked ? [...old, s.name] : old.filter((n) => n !== s.name))} />}
-              {s.name} · {(s.source_types ?? [s.source ?? "person"]).map((t) => labels[t]).join("、")} → {labels[s.target]}
+              {s.name} · {labels[s.source ?? "person"]} → {labels[s.target]}
               {review.selected?.includes(s.name) && <span className="text-xs">{review.status === "undone" ? "曾选中" : "已选用"}</span>}
             </label>
+            {s.source_types && s.source_types.length > 1 && (
+              <p className="text-sm">章节分类冲突：{s.source_types.map((t) => labels[t]).join("、")}</p>
+            )}
             <p className="text-sm">{s.reason}</p>
             {s.evidence.map((ev) => <blockquote className="border-l-2 pl-2 text-sm text-muted-foreground" key={ev.chapter + ":" + ev.start}>
               <Link className="mr-2 underline" to={novelPath(novelId, "read", "chapter=" + ev.chapter)}>第 {ev.chapter} 章</Link>

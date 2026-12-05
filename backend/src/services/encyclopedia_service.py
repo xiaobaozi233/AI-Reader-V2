@@ -1,7 +1,10 @@
 """Encyclopedia service: category stats, concept details, entity list with definitions."""
 
 
+from collections import Counter, defaultdict
+
 from src.db import chapter_fact_store
+from src.services.entity_aggregator import primary_type
 from src.services.name_authority import is_generic_person as _is_generic_person
 
 
@@ -36,263 +39,160 @@ async def _load_concept_overrides(
 
 
 async def get_category_stats(novel_id: str) -> dict:
-    """Get entity/concept counts by category."""
-    facts = await chapter_fact_store.get_all_chapter_facts(novel_id)
-    c_renames, c_recat, c_deleted = await _load_concept_overrides(novel_id)
+    entries = await _collect_entries(novel_id)
+    counts = Counter(e["type"] for e in entries.values())
+    categories = Counter(
+        e["category"] for e in entries.values() if e["type"] == "concept"
+    )
+    return {
+        "total": len(entries),
+        **{t: counts[t] for t in ("person", "location", "item", "org", "concept")},
+        "concept_categories": dict(sorted(categories.items())),
+    }
 
-    persons: set[str] = set()
-    locations: set[str] = set()
-    items: set[str] = set()
-    orgs: set[str] = set()
-    concepts: dict[str, set[str]] = {}  # category -> set of names
 
-    for fact_row in facts:
-        fact = fact_row["fact"]
+def _observations(fact):
+    for ch in fact.get("characters", []):
+        parts = [ch["appearance"][:50]] if ch.get("appearance") else []
+        for ab in (ch.get("abilities_gained") or [])[:2]:
+            parts.append(f"{ab.get('dimension', '')}: {ab.get('name', '')}")
+        yield ch.get("name"), "person", "person", " | ".join(parts), None
+    for loc in fact.get("locations", []):
+        yield (
+            loc.get("name"),
+            "location",
+            "location",
+            loc.get("description") or loc.get("type", ""),
+            loc.get("parent"),
+        )
+    for item in fact.get("item_events", []):
+        definition = (
+            f"{item.get('item_type') or ''} - {(item.get('description') or '')[:50]}"
+        )
+        yield item.get("item_name"), "item", "item", definition, None
+    for org in fact.get("org_events", []):
+        yield org.get("org_name"), "org", "org", org.get("org_type") or "", None
+    for concept in fact.get("new_concepts", []):
+        yield (
+            concept.get("name"),
+            "concept",
+            concept.get("category") or "其他",
+            (concept.get("definition") or "")[:100],
+            None,
+        )
 
-        for ch in fact.get("characters", []):
-            if ch.get("name"):
-                persons.add(ch["name"])
 
-        for loc in fact.get("locations", []):
-            if loc.get("name"):
-                locations.add(loc["name"])
-
-        for ie in fact.get("item_events", []):
-            if ie.get("item_name"):
-                items.add(ie["item_name"])
-
-        for oe in fact.get("org_events", []):
-            if oe.get("org_name"):
-                orgs.add(oe["org_name"])
-
-        for nc in fact.get("new_concepts", []):
-            name = nc.get("name", "")
-            cat = nc.get("category", "其他")
-            if name and name not in c_deleted:
-                cat = c_recat.get(name, cat)
-                name = c_renames.get(name, name)
-                if cat not in concepts:
-                    concepts[cat] = set()
-                concepts[cat].add(name)
-
-    # 实体级可见性 override(issue #66 Epic 1):隐藏不计数,改型换桶。
-    # 桶内是原始名(本函数不做 alias 合并),override key 是 canonical,
-    # 经 alias_map 展开后匹配。无 override 时零行为变化。
+async def _collect_entries(
+    novel_id: str,
+    *,
+    include_source_types: bool = False,
+    facts=None,
+    only_name: str | None = None,
+) -> dict[str, dict]:
+    from src.services.alias_resolver import build_alias_map
     from src.services.entity_visibility import (
         expand_hidden,
         expand_retype,
         get_visibility_overrides,
     )
 
-    hidden_ent, retype_ent = await get_visibility_overrides(novel_id)
-    if hidden_ent or retype_ent:
-        from src.services.alias_resolver import build_alias_map
-
-        alias_map = await build_alias_map(novel_id)
-        hidden_r = expand_hidden(alias_map, hidden_ent)
-        retype_r = expand_retype(alias_map, retype_ent)
-        buckets = {"person": persons, "location": locations, "item": items, "org": orgs}
-        for etype, names in buckets.items():
-            for n in list(names):
-                canon = alias_map.get(n, n)
-                if canon in hidden_r or n in hidden_r:
-                    names.discard(n)
-                    continue
-                target = retype_r.get(canon, retype_r.get(n))
-                if target and target != etype:
-                    names.discard(n)
-                    if target == "concept":
-                        concepts.setdefault(c_recat.get(canon, c_recat.get(n, "其他")), set()).add(n)
-                    else:
-                        buckets[target].add(n)
-        for _cat, names in list(concepts.items()):
-            for n in list(names):
-                if n in hidden_r:
-                    names.discard(n)
-                    continue
-                target = retype_r.get(n)
-                if target and target != "concept":
-                    names.discard(n)
-                    buckets[target].add(n)
-
-    total_concepts = sum(len(v) for v in concepts.values())
-
-    return {
-        "total": len(persons) + len(locations) + len(items) + len(orgs) + total_concepts,
-        "person": len(persons),
-        "location": len(locations),
-        "item": len(items),
-        "org": len(orgs),
-        "concept": total_concepts,
-        "concept_categories": {cat: len(names) for cat, names in sorted(concepts.items())},
+    if facts is None:
+        facts = await chapter_fact_store.get_all_chapter_facts(novel_id)
+    aliases = await build_alias_map(novel_id)
+    renames, recategories, deleted = await _load_concept_overrides(novel_id)
+    hidden, retyped = await get_visibility_overrides(novel_id)
+    hidden = expand_hidden(aliases, hidden)
+    retyped = expand_retype(aliases, retyped)
+    votes = defaultdict(lambda: defaultdict(set))
+    concept_votes = defaultdict(lambda: defaultdict(set))
+    descriptions = {}
+    edited_concepts = set()
+    manual_categories = {
+        renames.get(raw, raw): cat for raw, cat in recategories.items()
     }
+    for row in facts:
+        fact = row["fact"]
+        chapter = row.get("chapter_num") or fact.get("chapter_id", 0)
+        for raw, kind, category, definition, parent in _observations(fact):
+            if not raw:
+                continue
+            if kind == "concept":
+                if raw in deleted:
+                    continue
+                name = renames.get(raw, raw)
+                category = recategories.get(raw, category)
+                if raw in renames or raw in recategories:
+                    edited_concepts.add(name)
+            else:
+                name = aliases.get(raw, raw)
+            if only_name is not None and name != only_name:
+                continue
+            if name in hidden or (
+                kind == "person" and name not in retyped and _is_generic_person(name)
+            ):
+                continue
+            votes[name][kind].add(chapter)
+            if kind == "concept":
+                concept_votes[name][category].add(chapter)
+            key = (name, kind, category)
+            if key not in descriptions or (not descriptions[key][0] and definition):
+                descriptions[key] = (definition, parent)
+
+    entries = {}
+    for name, types in votes.items():
+        automatic = primary_type(types)
+        kind = retyped.get(name, "concept" if name in manual_categories else automatic)
+        category = kind
+        if kind == "concept":
+            cats = concept_votes[name]
+            category = manual_categories.get(name) or (
+                min(cats, key=lambda c: (-len(cats[c]), c)) if cats else "其他"
+            )
+        chapters = set.union(*types.values())
+        definition, parent = descriptions.get((name, kind, category), ("", None))
+        entry = {
+            "name": name,
+            "type": kind,
+            "category": category,
+            "definition": definition,
+            "first_chapter": min(chapters),
+            "chapter_count": len(chapters),
+        }
+        if kind == "location":
+            entry["parent"] = parent
+        if kind == "concept" or name in retyped or name in edited_concepts:
+            entry["edited"] = name in retyped or name in edited_concepts
+        if include_source_types:
+            groups = set(types) - {"concept"}
+            groups.update(
+                "species" if c == "种族" else "concept"
+                for c in concept_votes.get(name, {})
+            )
+            entry["source_types"] = sorted(groups)
+        entries[name] = entry
+    return entries
+
+
+async def get_primary_entry(novel_id: str, name: str) -> dict | None:
+    return (await _collect_entries(novel_id, only_name=name)).get(name)
 
 
 async def get_encyclopedia_entries(
     novel_id: str,
     category: str | None = None,
     sort_by: str = "name",
-    *, include_source_types: bool = False,
+    *,
+    include_source_types: bool = False,
 ) -> list[dict]:
-    """Get entity/concept entries for encyclopedia listing."""
-    facts = await chapter_fact_store.get_all_chapter_facts(novel_id)
-    # Resolve raw fact names to canonical so aliases (incl. user merges/splits)
-    # collapse into one entry, consistent with cards/graph (FR8 / Epic 5).
-    from src.services.alias_resolver import build_alias_map
-    alias_map = await build_alias_map(novel_id)
-    c_renames, c_recat, c_deleted = await _load_concept_overrides(novel_id)
-
-    from src.services.entity_visibility import (
-        expand_hidden,
-        expand_retype,
-        get_visibility_overrides,
+    entries = await _collect_entries(
+        novel_id, include_source_types=include_source_types
     )
-
-    hidden, retype = await get_visibility_overrides(novel_id)
-    hidden_r = expand_hidden(alias_map, hidden)
-    retype_r = expand_retype(alias_map, retype)
-
-    def matches_category(name: str, source_type: str, concept_category: str = "") -> bool:
-        if name in hidden_r:
-            return False
-        effective_type = retype_r.get(name, source_type)
-        if category is None or category == effective_type:
-            return True
-        if effective_type == "concept":
-            return category == (c_recat.get(name, "其他") if name in retype_r else concept_category)
-        return False
-
-    # Collect entries with first chapter and definition
-    entries: dict[str, dict] = {}
-    source_types: dict[str, set[str]] = {}
-    # Track chapters per entity for chapter_count
-    entry_chapters: dict[str, set[int]] = {}
-
-    def record_chapter(name: str, source_type: str, chapter: int) -> None:
-        entry_chapters.setdefault(name, set()).add(chapter)
-        if include_source_types:
-            source_types.setdefault(name, set()).add(source_type)
-
-    for fact_row in facts:
-        fact = fact_row["fact"]
-        chapter_id = fact.get("chapter_id", 0)
-
-        for ch in fact.get("characters", []):
-            name = ch.get("name", "")
-            if not name:
-                continue
-            name = alias_map.get(name, name)
-            if not matches_category(name, "person"):
-                continue
-            if name not in retype_r and _is_generic_person(name) is not None:
-                continue  # collective/generic reference, not a character
-            record_chapter(name, "person", chapter_id)
-            if name not in entries:
-                entries[name] = {
-                    "name": name,
-                    "type": "person",
-                    "category": "person",
-                    "definition": "",
-                    "first_chapter": chapter_id,
-                }
-            # Build a short definition from first appearance
-            if not entries[name]["definition"]:
-                parts = []
-                if ch.get("appearance"):
-                    parts.append(ch["appearance"][:50])
-                if ch.get("abilities_gained"):
-                    for ab in ch["abilities_gained"][:2]:
-                        parts.append(f"{ab.get('dimension', '')}: {ab.get('name', '')}")
-                entries[name]["definition"] = " | ".join(parts)
-
-        for loc in fact.get("locations", []):
-            name = loc.get("name", "")
-            if not name:
-                continue
-            name = alias_map.get(name, name)
-            if not matches_category(name, "location"):
-                continue
-            record_chapter(name, "location", chapter_id)
-            if name not in entries:
-                entries[name] = {
-                    "name": name,
-                    "type": "location",
-                    "category": "location",
-                    "definition": loc.get("description", "") or loc.get("type", ""),
-                    "first_chapter": chapter_id,
-                    "parent": loc.get("parent"),
-                }
-
-        for ie in fact.get("item_events", []):
-            name = ie.get("item_name", "")
-            if not name:
-                continue
-            name = alias_map.get(name, name)
-            if not matches_category(name, "item"):
-                continue
-            record_chapter(name, "item", chapter_id)
-            if name not in entries:
-                entries[name] = {
-                    "name": name,
-                    "type": "item",
-                    "category": "item",
-                    "definition": f"{ie.get('item_type') or ''} - {(ie.get('description') or '')[:50]}",
-                    "first_chapter": chapter_id,
-                }
-
-        for oe in fact.get("org_events", []):
-            name = oe.get("org_name", "")
-            if not name:
-                continue
-            name = alias_map.get(name, name)
-            if not matches_category(name, "org"):
-                continue
-            record_chapter(name, "org", chapter_id)
-            if name not in entries:
-                entries[name] = {
-                    "name": name,
-                    "type": "org",
-                    "category": "org",
-                    "definition": oe.get("org_type", "") or "",
-                    "first_chapter": chapter_id,
-                }
-
-        for nc in fact.get("new_concepts", []):
-            orig = nc.get("name", "")
-            cat = nc.get("category", "其他")
-            if not orig or orig in c_deleted:
-                continue
-            # Apply user concept overrides (keyed by original name).
-            edited = orig in c_renames or orig in c_recat
-            cat = c_recat.get(orig, cat)
-            name = c_renames.get(orig, orig)
-            if not matches_category(name, "concept", cat):
-                continue
-            record_chapter(name, "species" if cat == "种族" else "concept", chapter_id)
-            if name not in entries:
-                entries[name] = {
-                    "name": name,
-                    "type": "concept",
-                    "category": cat,
-                    "definition": (nc.get("definition") or "")[:100],
-                    "first_chapter": chapter_id,
-                    "edited": edited,
-                }
-
-    # Inject chapter_count and variant hints into every entry
+    result = [e for e in entries.values() if category is None or category in (e["type"], e["category"])]
     from src.extraction.fact_validator import get_name_variant_hint
-    for name, entry in entries.items():
-        entry["chapter_count"] = len(entry_chapters.get(name, set()))
-        if include_source_types:
-            entry["source_types"] = sorted(source_types[name])
-        hint = get_name_variant_hint(name)
+    for entry in result:
+        hint = get_name_variant_hint(entry["name"])
         if hint:
             entry["variant_hint"] = hint
-        if name in retype_r:
-            target = retype_r[name]
-            entry.update(type=target, category=c_recat.get(name, "其他") if target == "concept" else target, edited=True)
-
-    result = list(entries.values())
 
     # Load WorldStructure for tier/icon enrichment and hierarchy sort
     from src.db import world_structure_store
@@ -317,10 +217,15 @@ async def get_encyclopedia_entries(
                         entry["parent"] = auth_parent
             # Inject virtual parent nodes from location_parents so
             # the tree structure matches WorldStructureEditor
-            existing_names = {e["name"] for e in result if e.get("type") == "location"}
+            from src.services.alias_resolver import build_alias_map
+            from src.services.entity_visibility import expand_hidden, get_visibility_overrides
+            alias_map = await build_alias_map(novel_id)
+            hidden, retyped = await get_visibility_overrides(novel_id)
+            hidden_r = expand_hidden(alias_map, hidden)
+            existing_names = set(entries) | hidden_r
             parent_names = set(ws.location_parents.values()) - hidden_r
             for vp in parent_names - existing_names:
-                if retype_r.get(alias_map.get(vp, vp), "location") != "location":
+                if alias_map.get(vp, vp) in existing_names or vp in retyped:
                     continue
                 auth_parent = ws.location_parents.get(vp)
                 tier = (ws.location_tiers or {}).get(vp, "")
@@ -339,7 +244,7 @@ async def get_encyclopedia_entries(
                 })
         result = _sort_by_hierarchy(result)
     elif sort_by == "mentions":
-        result.sort(key=lambda e: -len(entry_chapters.get(e["name"], set())))
+        result.sort(key=lambda e: -e["chapter_count"])
     elif sort_by == "chapter":
         result.sort(key=lambda e: e["first_chapter"])
     else:
@@ -402,7 +307,8 @@ def _sort_by_hierarchy(entries: list[dict]) -> list[dict]:
 async def get_concept_detail(novel_id: str, name: str) -> dict | None:
     """Get full detail for a concept entry. `name` may be a user-renamed name."""
     facts = await chapter_fact_store.get_all_chapter_facts(novel_id)
-    c_renames, c_recat, c_deleted = await _load_concept_overrides(novel_id)
+    entries = await _collect_entries(novel_id, facts=facts)
+    c_renames, _, c_deleted = await _load_concept_overrides(novel_id)
     # `name` is the display name; resolve back to the original extracted name to
     # match against the facts (which store the original).
     reverse = {new: old for old, new in c_renames.items()}
@@ -411,35 +317,23 @@ async def get_concept_detail(novel_id: str, name: str) -> dict | None:
         return None
     display_name = c_renames.get(orig, orig)
 
-    # 实体级可见性 override(issue #66 Epic 1):隐藏的概念详情不返回;
-    # 改型离开 concept 的概念也不再走概念详情。
-    from src.services.entity_visibility import get_visibility_overrides
-
-    hidden_ent, retype_ent = await get_visibility_overrides(novel_id)
-    if orig in hidden_ent or name in hidden_ent:
+    entry = entries.get(display_name)
+    if not entry or entry["type"] != "concept":
         return None
-    target = retype_ent.get(orig, retype_ent.get(name))
-    if target and target != "concept":
-        return None
-
-    concept_info: dict | None = None
+    concept_info = dict(entry)
     excerpts: list[dict] = []
     related_concepts: set[str] = set()
 
     for fact_row in facts:
         fact = fact_row["fact"]
-        chapter_id = fact.get("chapter_id", 0)
+        chapter_id = fact_row.get("chapter_num") or fact.get("chapter_id", 0)
 
         for nc in fact.get("new_concepts", []):
             if nc.get("name") == orig:
-                if concept_info is None:
-                    concept_info = {
-                        "name": display_name,
-                        "category": c_recat.get(orig, nc.get("category", "其他")),
-                        "definition": nc.get("definition", ""),
-                        "first_chapter": chapter_id,
-                        "edited": orig in c_renames or orig in c_recat,
-                    }
+                # Keep the full definition from the chosen subcategory.
+                definition = nc.get("definition", "")
+                if definition and definition[:100] == entry["definition"]:
+                    concept_info["definition"] = definition
                 # Collect related concepts
                 for rel in nc.get("related", []):
                     if rel and rel != orig:
@@ -451,19 +345,13 @@ async def get_concept_detail(novel_id: str, name: str) -> dict | None:
                         "text": nc["definition"],
                     })
 
-    if concept_info is None and target == "concept":
+    if not excerpts and entry.get("edited"):
         # A corrected person has no original new_concepts row. Show its verified source.
         from src.db.entity_override_store import load_overrides
         edits = await load_overrides(novel_id)
         correction = next((e["override_json"] for e in edits if e["override_type"] == "entity_retype"
                            and e["override_key"] == orig), {})
         excerpts = [{"chapter": e["chapter"], "text": e["text"]} for e in correction.get("evidence", [])]
-        if excerpts:
-            concept_info = {"name": display_name, "category": c_recat.get(orig, "其他"), "definition": "",
-                            "first_chapter": excerpts[0]["chapter"], "edited": True}
-    if concept_info is None:
-        return None
-
     concept_info["excerpts"] = excerpts[:5]
     concept_info["related_concepts"] = sorted(related_concepts)
 
@@ -471,12 +359,12 @@ async def get_concept_detail(novel_id: str, name: str) -> dict | None:
     related_entities: list[dict] = []
     for fact_row in facts:
         fact = fact_row["fact"]
-        chapter_id = fact.get("chapter_id", 0)
+        chapter_id = fact_row.get("chapter_num") or fact.get("chapter_id", 0)
         for evt in fact.get("events", []):
             summary = evt.get("summary", "")
             if orig in summary:
                 for p in evt.get("participants", []):
-                    related_entities.append({"name": p, "type": "person", "chapter": chapter_id})
+                    related_entities.append({"name": p, "type": entries.get(p, {}).get("type", "person"), "chapter": chapter_id})
 
     # Deduplicate
     seen: set[str] = set()

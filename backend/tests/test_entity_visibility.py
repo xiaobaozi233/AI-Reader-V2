@@ -381,7 +381,7 @@ async def test_move_mixed_person_to_item_from_encyclopedia(api_client):
     for row in await db.execute_fetchall("SELECT id,fact_json FROM chapter_facts ORDER BY id"):
         fact = json.loads(row["fact_json"])
         if fact.get("item_events"):
-            fact["characters"].append({"name": "金箍棒"})
+            fact["characters"].extend([{"name": "金箍棒"}] * 3)
         else:
             fact["item_events"] = [item]
         await db.execute("UPDATE chapter_facts SET fact_json=? WHERE id=?", (json.dumps(fact), row["id"]))
@@ -392,7 +392,14 @@ async def test_move_mixed_person_to_item_from_encyclopedia(api_client):
         rows = (await client.get(base + "/encyclopedia/entries", params={"category": category})).json()
         return [e["name"] for e in rows["entries"]]
 
-    assert "金箍棒" in await names("person")
+    assert "金箍棒" not in await names("person")
+    assert (await names("item")).count("金箍棒") == 1
+    assert (await client.get(base + "/entities/金箍棒?type=person")).json()["type"] == "item"
+    stats = (await client.get(base + "/encyclopedia")).json()
+    groups = [await names(t) for t in ("person", "location", "org", "item", "concept")]
+    assert list(map(len, groups)) == [stats[t] for t in ("person", "location", "org", "item", "concept")]
+    flattened = sum(groups, [])
+    assert len(set(flattened)) == len(flattened) == stats["total"]
     body = {"name": "金箍棒", "source": "person", "to": "item"}
     for _ in range(2):
         response = await client.post(base + "/entity-overrides/retype", json=body)
@@ -404,3 +411,42 @@ async def test_move_mixed_person_to_item_from_encyclopedia(api_client):
                               json={"name": "金箍棒", "source": "item", "to": "org"})).is_success
     assert "金箍棒" not in await names("item")
     assert "金箍棒" in await names("org")
+    profile = (await client.get(base + "/entities/金箍棒?type=item")).json()
+    assert (profile["type"], profile["stats"]["chapter_count"]) == ("org", 2)
+    assert (await client.post(base + "/entity-overrides/retype",
+                              json={"name": "金箍棒", "source": "org", "to": "concept"})).is_success
+    entry = (await client.get(base + "/encyclopedia/金箍棒")).json()
+    card = (await client.get(base + "/entities/金箍棒?type=person")).json()
+    assert entry["type"] == card["type"] == "concept"
+    assert entry["category"] == card["category"] == "其他"
+    assert (await names("其他")).count("金箍棒") == 1
+
+
+@pytest.mark.asyncio
+async def test_concept_primary_group_counts_and_detail_follow_manual_choice(api_client):
+    client, db = api_client
+    await _seed(db)
+    rows = await db.execute_fetchall("SELECT id, fact_json FROM chapter_facts ORDER BY id")
+    for i, row in enumerate(rows):
+        fact = json.loads(row["fact_json"])
+        fact["new_concepts"] = [
+            {"name": "羽族", "category": "种族", "definition": "族群"},
+        ]
+        if i == 0:
+            fact["characters"].append({"name": "羽族"})
+            fact["new_concepts"].insert(0, {"name": "羽族", "category": "其他", "definition": "旧定义"})
+        await db.execute("UPDATE chapter_facts SET fact_json=? WHERE id=?", (json.dumps(fact), row["id"]))
+    await db.commit()
+    base = f"/api/novels/{NOVEL}"
+    detail = (await client.get(base + "/encyclopedia/羽族")).json()
+    assert (detail["category"], detail["definition"], detail["chapter_count"]) == ("种族", "族群", 2)
+    assert (await client.get(base + "/entities/羽族?type=person")).json()["type"] == "concept"
+    assert (await client.get(base + "/encyclopedia")).json()["concept_categories"] == {"种族": 1}
+    saved = await client.post(base + "/entity-overrides/retype",
+                              json={"name": "羽族", "source": "concept", "to": "person"})
+    assert saved.is_success
+    assert (await client.get(base + "/encyclopedia/羽族")).status_code == 404
+    assert (await client.get(base + "/entities/羽族?type=concept")).json()["type"] == "person"
+    assert (await client.get(base + "/encyclopedia")).json()["concept_categories"] == {}
+    assert (await client.delete(base + f"/entity-overrides/{saved.json()['override_id']}")).is_success
+    assert (await client.get(base + "/encyclopedia/羽族")).json()["category"] == "种族"

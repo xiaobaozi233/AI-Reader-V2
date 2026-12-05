@@ -64,7 +64,7 @@ describe("entityCardStore", () => {
 
   it("refresh clears the profile cache and bumps reloadNonce", () => {
     const s = useEntityCardStore.getState()
-    s.setCachedProfile("person", "孙悟空", makeProfile("孙悟空"))
+    s.setCachedProfile("n1", "person", "孙悟空", makeProfile("孙悟空"))
     const nonce = s.reloadNonce
 
     useEntityCardStore.getState().refresh()
@@ -79,7 +79,7 @@ describe("entityCardStore", () => {
   it("replaceCurrent swaps the last breadcrumb and clears the cache", () => {
     useEntityCardStore.getState().openCard("甲", "person")
     useEntityCardStore.getState().navigateTo("乙", "person")
-    useEntityCardStore.getState().setCachedProfile("person", "乙", makeProfile("乙"))
+    useEntityCardStore.getState().setCachedProfile("n1", "person", "乙", makeProfile("乙"))
 
     useEntityCardStore.getState().replaceCurrent("丙", "person")
 
@@ -115,30 +115,31 @@ describe("entityCardStore", () => {
 
   it("profile cache roundtrips and evicts the oldest entry beyond 50", () => {
     const s = useEntityCardStore.getState()
-    expect(s.getCachedProfile("person", "不存在")).toBeUndefined()
+    expect(s.getCachedProfile("n1", "person", "不存在")).toBeUndefined()
 
     for (let i = 0; i < 50; i++) {
-      useEntityCardStore.getState().setCachedProfile("person", `角色${i}`, makeProfile(`角色${i}`))
+      useEntityCardStore.getState().setCachedProfile("n1", "person", `角色${i}`, makeProfile(`角色${i}`))
     }
     expect(useEntityCardStore.getState().profileCache.size).toBe(50)
 
-    useEntityCardStore.getState().setCachedProfile("person", "新角色", makeProfile("新角色"))
+    useEntityCardStore.getState().setCachedProfile("n1", "person", "新角色", makeProfile("新角色"))
 
     const after = useEntityCardStore.getState()
     expect(after.profileCache.size).toBe(50)
-    expect(after.getCachedProfile("person", "角色0")).toBeUndefined()
-    expect(after.getCachedProfile("person", "角色1")).toBeDefined()
-    expect(after.getCachedProfile("person", "新角色")).toBeDefined()
+    expect(after.getCachedProfile("n1", "person", "角色0")).toBeUndefined()
+    expect(after.getCachedProfile("n1", "person", "角色1")).toBeDefined()
+    expect(after.getCachedProfile("n1", "person", "新角色")).toBeDefined()
+    expect(after.getCachedProfile("n2", "person", "新角色")).toBeUndefined()
   })
 
   it("re-setting an existing cache key does not trigger eviction", () => {
     for (let i = 0; i < 50; i++) {
-      useEntityCardStore.getState().setCachedProfile("person", `角色${i}`, makeProfile(`角色${i}`))
+      useEntityCardStore.getState().setCachedProfile("n1", "person", `角色${i}`, makeProfile(`角色${i}`))
     }
-    useEntityCardStore.getState().setCachedProfile("person", "角色0", makeProfile("角色0-v2"))
+    useEntityCardStore.getState().setCachedProfile("n1", "person", "角色0", makeProfile("角色0-v2"))
 
     const after = useEntityCardStore.getState()
     expect(after.profileCache.size).toBe(50)
-    expect(after.getCachedProfile("person", "角色0")?.name).toBe("角色0-v2")
+    expect(after.getCachedProfile("n1", "person", "角色0")?.name).toBe("角色0-v2")
   })
 })

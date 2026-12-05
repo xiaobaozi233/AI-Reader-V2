@@ -29,8 +29,8 @@ interface EntityCardState {
   close: () => void
   openConceptPopup: (data: { name: string; definition: string; category: string; related: string[] }) => void
   closeConceptPopup: () => void
-  getCachedProfile: (type: EntityType, name: string) => EntityProfile | undefined
-  setCachedProfile: (type: EntityType, name: string, profile: EntityProfile) => void
+  getCachedProfile: (novelId: string, type: EntityType, name: string) => EntityProfile | undefined
+  setCachedProfile: (novelId: string, type: EntityType, name: string, profile: EntityProfile) => void
 }
 
 const MAX_BREADCRUMBS = 10
@@ -101,11 +101,11 @@ export const useEntityCardStore = create<EntityCardState>((set, get) => ({
   openConceptPopup: (data) => set({ conceptPopup: data }),
   closeConceptPopup: () => set({ conceptPopup: null }),
 
-  getCachedProfile: (type, name) => get().profileCache.get(`${type}:${name}`),
+  getCachedProfile: (novelId, type, name) => get().profileCache.get(JSON.stringify([novelId, type, name])),
 
-  setCachedProfile: (type, name, profile) => {
+  setCachedProfile: (novelId, type, name, profile) => {
     const cache = get().profileCache
-    const key = `${type}:${name}`
+    const key = JSON.stringify([novelId, type, name])
     if (cache.size >= MAX_PROFILE_CACHE && !cache.has(key)) {
       // FIFO eviction
       const firstKey = cache.keys().next().value

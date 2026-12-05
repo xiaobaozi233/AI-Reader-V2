@@ -49,7 +49,7 @@ export function EntityCardDrawer({ novelId }: EntityCardDrawerProps) {
 
     const resolvedName = aliasMap[crumbName] ?? crumbName
     // Check cache first
-    const cached = getCachedProfile(crumbType, resolvedName)
+    const cached = getCachedProfile(novelId, crumbType, resolvedName)
     if (cached) {
       setProfile(cached)
       return
@@ -65,7 +65,7 @@ export function EntityCardDrawer({ novelId }: EntityCardDrawerProps) {
         if (!cancelled) {
           const p = data as unknown as EntityProfile
           setProfile(p)
-          setCachedProfile(crumbType, resolvedName, p)
+          setCachedProfile(novelId, crumbType, resolvedName, p)
         }
       } catch {
         if (!cancelled) setError("加载失败，请重试")
@@ -80,10 +80,6 @@ export function EntityCardDrawer({ novelId }: EntityCardDrawerProps) {
 
   const handleEntityClick = useCallback(
     (name: string, type: string) => {
-      if (type === "concept") {
-        // Concepts don't have full profiles, skip for now
-        return
-      }
       navigateTo(name, type as EntityType)
     },
     [navigateTo],
@@ -182,6 +178,14 @@ export function EntityCardDrawer({ novelId }: EntityCardDrawerProps) {
               )}
               {profile.type === "org" && (
                 <OrgCard profile={profile} onEntityClick={handleEntityClick} onChapterClick={handleChapterClick} novelId={novelId} />
+              )}
+
+              {profile.type === "concept" && (
+                <section className="space-y-2 py-4">
+                  <h3 className="font-medium">{profile.name}</h3>
+                  <p className="text-sm text-muted-foreground">概念 · {profile.category}</p>
+                  {profile.definition && <p>{profile.definition}</p>}
+                </section>
               )}
 
               {/* Cross-page navigation */}
