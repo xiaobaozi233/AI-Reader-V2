@@ -139,6 +139,26 @@ async def get_encyclopedia_entries(
     alias_map = await build_alias_map(novel_id)
     c_renames, c_recat, c_deleted = await _load_concept_overrides(novel_id)
 
+    from src.services.entity_visibility import (
+        expand_hidden,
+        expand_retype,
+        get_visibility_overrides,
+    )
+
+    hidden, retype = await get_visibility_overrides(novel_id)
+    hidden_r = expand_hidden(alias_map, hidden)
+    retype_r = expand_retype(alias_map, retype)
+
+    def matches_category(name: str, source_type: str, concept_category: str = "") -> bool:
+        if name in hidden_r:
+            return False
+        effective_type = retype_r.get(name, source_type)
+        if category is None or category == effective_type:
+            return True
+        if effective_type == "concept":
+            return category == ("其他" if name in retype_r else concept_category)
+        return False
+
     # Collect entries with first chapter and definition
     entries: dict[str, dict] = {}
     # Track chapters per entity for chapter_count
@@ -148,108 +168,107 @@ async def get_encyclopedia_entries(
         fact = fact_row["fact"]
         chapter_id = fact.get("chapter_id", 0)
 
-        if category is None or category == "person":
-            for ch in fact.get("characters", []):
-                name = ch.get("name", "")
-                if not name:
-                    continue
-                name = alias_map.get(name, name)
-                if _is_generic_person(name) is not None:
-                    continue  # collective/generic reference, not a character
-                entry_chapters.setdefault(name, set()).add(chapter_id)
-                if name not in entries:
-                    entries[name] = {
-                        "name": name,
-                        "type": "person",
-                        "category": "person",
-                        "definition": "",
-                        "first_chapter": chapter_id,
-                    }
-                # Build a short definition from first appearance
-                if not entries[name]["definition"]:
-                    parts = []
-                    if ch.get("appearance"):
-                        parts.append(ch["appearance"][:50])
-                    if ch.get("abilities_gained"):
-                        for ab in ch["abilities_gained"][:2]:
-                            parts.append(f"{ab.get('dimension', '')}: {ab.get('name', '')}")
-                    entries[name]["definition"] = " | ".join(parts)
+        for ch in fact.get("characters", []):
+            name = ch.get("name", "")
+            if not name:
+                continue
+            name = alias_map.get(name, name)
+            if not matches_category(name, "person"):
+                continue
+            if name not in retype_r and _is_generic_person(name) is not None:
+                continue  # collective/generic reference, not a character
+            entry_chapters.setdefault(name, set()).add(chapter_id)
+            if name not in entries:
+                entries[name] = {
+                    "name": name,
+                    "type": "person",
+                    "category": "person",
+                    "definition": "",
+                    "first_chapter": chapter_id,
+                }
+            # Build a short definition from first appearance
+            if not entries[name]["definition"]:
+                parts = []
+                if ch.get("appearance"):
+                    parts.append(ch["appearance"][:50])
+                if ch.get("abilities_gained"):
+                    for ab in ch["abilities_gained"][:2]:
+                        parts.append(f"{ab.get('dimension', '')}: {ab.get('name', '')}")
+                entries[name]["definition"] = " | ".join(parts)
 
-        if category is None or category == "location":
-            for loc in fact.get("locations", []):
-                name = loc.get("name", "")
-                if not name:
-                    continue
-                name = alias_map.get(name, name)
-                entry_chapters.setdefault(name, set()).add(chapter_id)
-                if name not in entries:
-                    entries[name] = {
-                        "name": name,
-                        "type": "location",
-                        "category": "location",
-                        "definition": loc.get("description", "") or loc.get("type", ""),
-                        "first_chapter": chapter_id,
-                        "parent": loc.get("parent"),
-                    }
+        for loc in fact.get("locations", []):
+            name = loc.get("name", "")
+            if not name:
+                continue
+            name = alias_map.get(name, name)
+            if not matches_category(name, "location"):
+                continue
+            entry_chapters.setdefault(name, set()).add(chapter_id)
+            if name not in entries:
+                entries[name] = {
+                    "name": name,
+                    "type": "location",
+                    "category": "location",
+                    "definition": loc.get("description", "") or loc.get("type", ""),
+                    "first_chapter": chapter_id,
+                    "parent": loc.get("parent"),
+                }
 
-        if category is None or category == "item":
-            for ie in fact.get("item_events", []):
-                name = ie.get("item_name", "")
-                if not name:
-                    continue
-                name = alias_map.get(name, name)
-                entry_chapters.setdefault(name, set()).add(chapter_id)
-                if name not in entries:
-                    entries[name] = {
-                        "name": name,
-                        "type": "item",
-                        "category": "item",
-                        "definition": f"{ie.get('item_type') or ''} - {(ie.get('description') or '')[:50]}",
-                        "first_chapter": chapter_id,
-                    }
+        for ie in fact.get("item_events", []):
+            name = ie.get("item_name", "")
+            if not name:
+                continue
+            name = alias_map.get(name, name)
+            if not matches_category(name, "item"):
+                continue
+            entry_chapters.setdefault(name, set()).add(chapter_id)
+            if name not in entries:
+                entries[name] = {
+                    "name": name,
+                    "type": "item",
+                    "category": "item",
+                    "definition": f"{ie.get('item_type') or ''} - {(ie.get('description') or '')[:50]}",
+                    "first_chapter": chapter_id,
+                }
 
-        if category is None or category == "org":
-            for oe in fact.get("org_events", []):
-                name = oe.get("org_name", "")
-                if not name:
-                    continue
-                name = alias_map.get(name, name)
-                entry_chapters.setdefault(name, set()).add(chapter_id)
-                if name not in entries:
-                    entries[name] = {
-                        "name": name,
-                        "type": "org",
-                        "category": "org",
-                        "definition": oe.get("org_type", "") or "",
-                        "first_chapter": chapter_id,
-                    }
+        for oe in fact.get("org_events", []):
+            name = oe.get("org_name", "")
+            if not name:
+                continue
+            name = alias_map.get(name, name)
+            if not matches_category(name, "org"):
+                continue
+            entry_chapters.setdefault(name, set()).add(chapter_id)
+            if name not in entries:
+                entries[name] = {
+                    "name": name,
+                    "type": "org",
+                    "category": "org",
+                    "definition": oe.get("org_type", "") or "",
+                    "first_chapter": chapter_id,
+                }
 
-        if category is None or category == "concept" or (
-            category and category not in ("person", "location", "item", "org")
-        ):
-            for nc in fact.get("new_concepts", []):
-                orig = nc.get("name", "")
-                cat = nc.get("category", "其他")
-                if not orig or orig in c_deleted:
-                    continue
-                # Apply user concept overrides (keyed by original name).
-                edited = orig in c_renames or orig in c_recat
-                cat = c_recat.get(orig, cat)
-                name = c_renames.get(orig, orig)
-                # If filtering by specific concept sub-category
-                if category and category not in ("concept", "person", "location", "item", "org"):
-                    if cat != category:
-                        continue
-                entry_chapters.setdefault(name, set()).add(chapter_id)
-                if name not in entries:
-                    entries[name] = {
-                        "name": name,
-                        "type": "concept",
-                        "category": cat,
-                        "definition": (nc.get("definition") or "")[:100],
-                        "first_chapter": chapter_id,
-                        "edited": edited,
-                    }
+        for nc in fact.get("new_concepts", []):
+            orig = nc.get("name", "")
+            cat = nc.get("category", "其他")
+            if not orig or orig in c_deleted:
+                continue
+            # Apply user concept overrides (keyed by original name).
+            edited = orig in c_renames or orig in c_recat
+            cat = c_recat.get(orig, cat)
+            name = c_renames.get(orig, orig)
+            if not matches_category(name, "concept", cat):
+                continue
+            entry_chapters.setdefault(name, set()).add(chapter_id)
+            if name not in entries:
+                entries[name] = {
+                    "name": name,
+                    "type": "concept",
+                    "category": cat,
+                    "definition": (nc.get("definition") or "")[:100],
+                    "first_chapter": chapter_id,
+                    "edited": edited,
+                }
 
     # Inject chapter_count and variant hints into every entry
     from src.extraction.fact_validator import get_name_variant_hint
@@ -258,30 +277,9 @@ async def get_encyclopedia_entries(
         hint = get_name_variant_hint(name)
         if hint:
             entry["variant_hint"] = hint
-
-    # 实体级可见性 override(issue #66 Epic 1):隐藏剔除,改型换 type/category。
-    # 无 override 时零行为变化。
-    from src.services.entity_visibility import (
-        expand_hidden,
-        expand_retype,
-        get_visibility_overrides,
-    )
-
-    hidden_ent, retype_ent = await get_visibility_overrides(novel_id)
-    hidden_r: set[str] = set()
-    if hidden_ent or retype_ent:
-        hidden_r = expand_hidden(alias_map, hidden_ent)
-        retype_r = expand_retype(alias_map, retype_ent)
-        for name in list(entries):
-            if name in hidden_r:
-                del entries[name]
-                entry_chapters.pop(name, None)
-                continue
-            target = retype_r.get(name)
-            if target:
-                entries[name]["type"] = target
-                entries[name]["category"] = "其他" if target == "concept" else target
-                entries[name]["edited"] = True
+        if name in retype_r:
+            target = retype_r[name]
+            entry.update(type=target, category="其他" if target == "concept" else target, edited=True)
 
     result = list(entries.values())
 
@@ -311,6 +309,8 @@ async def get_encyclopedia_entries(
             existing_names = {e["name"] for e in result if e.get("type") == "location"}
             parent_names = set(ws.location_parents.values()) - hidden_r
             for vp in parent_names - existing_names:
+                if retype_r.get(alias_map.get(vp, vp), "location") != "location":
+                    continue
                 auth_parent = ws.location_parents.get(vp)
                 tier = (ws.location_tiers or {}).get(vp, "")
                 icon = (ws.location_icons or {}).get(vp, "")

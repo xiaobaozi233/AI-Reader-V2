@@ -260,6 +260,14 @@ async def test_retype_person_to_item(vis_db):
     await _reset_overrides(vis_db)
     await _retype("白骨精", "item", "person")
 
+    stats = await encyclopedia_service.get_category_stats(NOVEL)
+    persons = await encyclopedia_service.get_encyclopedia_entries(NOVEL, "person")
+    items = await encyclopedia_service.get_encyclopedia_entries(NOVEL, "item")
+    assert stats["person"] == len(persons)
+    assert stats["item"] == len(items)
+    assert "白骨精" not in {e["name"] for e in persons}
+    assert [e["type"] for e in items if e["name"] == "白骨精"] == ["item"]
+
     entities = await entity_aggregator.get_all_entities(NOVEL)
     assert {e.name: e.type for e in entities}["白骨精"] == "item"
 
@@ -301,6 +309,10 @@ async def test_retype_org_to_concept(vis_db):
     entry = {e["name"]: e for e in entries}["天庭"]
     assert entry["type"] == "concept"
     assert entry["category"] == "其他"  # 改型入概念无子类,落默认分类
+    for group in ("concept", "其他"):
+        assert entry in await encyclopedia_service.get_encyclopedia_entries(NOVEL, group)
+    for group in ("org", "功法"):
+        assert entry not in await encyclopedia_service.get_encyclopedia_entries(NOVEL, group)
 
     highlight = await chapter_store.get_chapter_entities(NOVEL, 1)
     assert {e["name"]: e["type"] for e in highlight}["天庭"] == "concept"

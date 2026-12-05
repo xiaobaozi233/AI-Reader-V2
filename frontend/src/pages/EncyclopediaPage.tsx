@@ -110,6 +110,7 @@ export default function EncyclopediaPage() {
   const [conceptEditMode, setConceptEditMode] = useState<null | "rename" | "recategory">(null)
   const [conceptEditValue, setConceptEditValue] = useState("")
   const [conceptEditBusy, setConceptEditBusy] = useState(false)
+  const entityEditRevision = useEntityCardStore((s) => s.reloadNonce)
   const [refreshKey, setRefreshKey] = useState(0)
   const [expandedNodes, setExpandedNodes] = useState<Set<string>>(new Set())
   const [rebuilding, setRebuilding] = useState(false)
@@ -132,8 +133,12 @@ export default function EncyclopediaPage() {
   // Load stats
   useEffect(() => {
     if (!novelId) return
-    fetchEncyclopediaStats(novelId).then((data) => setStats(data as unknown as CategoryStats))
-  }, [novelId, refreshKey])
+    let active = true
+    fetchEncyclopediaStats(novelId).then((data) => {
+      if (active) setStats(data as unknown as CategoryStats)
+    })
+    return () => { active = false }
+  }, [novelId, refreshKey, entityEditRevision])
 
   // Load location conflicts when hierarchy view is active
   useEffect(() => {
@@ -147,10 +152,12 @@ export default function EncyclopediaPage() {
     setLoading(true)
     setConceptDetail(null)
     trackEvent("view_encyclopedia")
+    let active = true
     fetchEncyclopediaEntries(novelId, activeCategory ?? undefined, sortBy)
-      .then((data) => setEntries(data.entries))
-      .finally(() => setLoading(false))
-  }, [novelId, activeCategory, sortBy, refreshKey])
+      .then((data) => { if (active) setEntries(data.entries) })
+      .finally(() => { if (active) setLoading(false) })
+    return () => { active = false }
+  }, [novelId, activeCategory, sortBy, refreshKey, entityEditRevision])
 
   // Filtered entries by search
   const filteredEntries = useMemo(() => {
@@ -455,7 +462,7 @@ export default function EncyclopediaPage() {
           </div>
 
           {activeCategory === "__myedits__" ? (
-            <MyEditsPanel novelId={novelId!} onOpenEntity={(name) => openEntityCard(name, "person")} />
+            <MyEditsPanel novelId={novelId!} onUndo={() => setRefreshKey((k) => k + 1)} onOpenEntity={(name) => openEntityCard(name, "person")} />
           ) : activeCategory === "__worldview__" ? (
             <div className="p-4 space-y-4">
               {!worldStructure ? (

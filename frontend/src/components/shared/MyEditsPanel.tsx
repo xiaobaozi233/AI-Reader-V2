@@ -6,12 +6,13 @@ import { Badge } from "@/components/ui/badge"
 
 interface Props {
   novelId: string
+  onUndo?: () => void
   /** Optional: open an entity card when a record is clicked. */
   onOpenEntity?: (name: string) => void
 }
 
 /** Centralized "我的修正" list — all user alias merges/splits, each undoable (FR6). */
-export function MyEditsPanel({ novelId, onOpenEntity }: Props) {
+export function MyEditsPanel({ novelId, onOpenEntity, onUndo }: Props) {
   const [overrides, setOverrides] = useState<EntityOverride[]>([])
   const [loading, setLoading] = useState(true)
   const [busyId, setBusyId] = useState<number | null>(null)
@@ -30,6 +31,7 @@ export function MyEditsPanel({ novelId, onOpenEntity }: Props) {
     setBusyId(id)
     try {
       await deleteEntityOverride(novelId, id)
+      onUndo?.()
       setOverrides((prev) => prev.filter((o) => o.id !== id))
     } finally {
       setBusyId(null)
