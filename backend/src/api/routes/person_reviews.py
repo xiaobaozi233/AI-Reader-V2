@@ -1,4 +1,4 @@
-"""Human-confirmed cloud review of encyclopedia person entries."""
+"""Human-confirmed cloud review of encyclopedia entry classifications."""
 
 import json
 

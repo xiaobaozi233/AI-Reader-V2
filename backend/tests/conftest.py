@@ -174,6 +174,7 @@ _CONNECTION_MODULES = (
     "src.services.backup_service",
     "src.services.export_service",
     "src.services.person_review",
+    "src.services.entity_aggregator",
     "src.services.visualization_service",
 )
 

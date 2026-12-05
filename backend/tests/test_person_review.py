@@ -17,6 +17,8 @@ def cloud(monkeypatch):
     async def generate(**kw):
         data = json.loads(kw["prompt"])
         if isinstance(data, list):
+            assert all(row["type"] == "person" for row in data)
+            data = [row["name"] for row in data]
             assert set(data) == {"青石印", "羽族", "石猴", "秋水"}
             return {"names": [*data, "编造的名称"]}, None
         assert set(data) == {"青石印", "羽族", "石猴"}
@@ -145,3 +147,76 @@ async def test_review_key_is_bound_to_saved_endpoint(monkeypatch):
         await person_reviews.review_client(
             person_reviews.ReviewConfig(provider="openai", model="my-model")
         )
+
+
+@pytest.mark.asyncio
+async def test_review_all_groups_with_original_evidence(api_client, monkeypatch):
+    client, db = api_client
+    await seed(db)
+    facts = {
+        "characters": [{"name": "青石印"}],
+        "locations": [{"name": "落星剑"}],
+        "org_events": [{"org_name": "青石镇"}],
+        "item_events": [{"item_name": "云中客"}, {"item_name": "青石印"}],
+        "new_concepts": [{"name": "南山派", "category": "其他"}],
+    }
+    sources = {
+        "青石印": "person",
+        "落星剑": "location",
+        "青石镇": "org",
+        "云中客": "item",
+        "南山派": "concept",
+    }
+    targets = {
+        "青石印": "item",
+        "落星剑": "item",
+        "青石镇": "location",
+        "云中客": "person",
+        "南山派": "org",
+    }
+    await db.execute("UPDATE chapter_facts SET fact_json=?", (json.dumps(facts),))
+    await db.execute(
+        "UPDATE chapters SET content=?",
+        ("云中客在青石镇拜入南山派，得落星剑与青石印。",),
+    )
+    await db.commit()
+
+    async def generate(**kw):
+        data = json.loads(kw["prompt"])
+        if isinstance(data, list):
+            assert {e["name"]: e["type"] for e in data} == sources
+            return {"names": [n for n in sources if n != "青石印"]}, None
+        assert all(n in data[n][0]["text"] for n in sources)
+        return {
+            "decisions": [
+                {"name": n, "target": t, "reason": "原文可核验", "evidence": [1]}
+                for n, t in targets.items()
+            ]
+        }, None
+
+    cloud = AsyncMock()
+    cloud.generate.side_effect = generate
+    monkeypatch.setattr(
+        person_reviews, "review_client", AsyncMock(return_value=("test", cloud))
+    )
+    result = (
+        await client.post(BASE, json={"provider": "test", "model": "model"})
+    ).json()
+    assert result["scanned"] == 5
+    mixed = next(s for s in result["suggestions"] if s["name"] == "青石印")
+    assert mixed["source_types"] == ["item", "person"]
+    assert {s["name"]: s["source"] for s in result["suggestions"]} == sources
+    path = f"{BASE}/{result['id']}"
+    assert (
+        await client.post(path + "/apply", json={"names": list(targets)})
+    ).json() == {"count": 5}
+
+    async def types():
+        return {
+            e["name"]: e["type"]
+            for e in await encyclopedia_service.get_encyclopedia_entries("review-book")
+        }
+
+    assert await types() == targets
+    assert (await client.post(path + "/undo")).json() == {"count": 5}
+    assert await types() == sources

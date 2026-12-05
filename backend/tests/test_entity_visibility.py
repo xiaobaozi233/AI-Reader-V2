@@ -370,3 +370,37 @@ async def test_fact_json_byte_immutable(vis_db):
     )
     after = [row[0] for row in await cur.fetchall()]
     assert before == after
+
+
+@pytest.mark.asyncio
+async def test_move_mixed_person_to_item_from_encyclopedia(api_client):
+    client, db = api_client
+    await _seed(db)
+    # This weapon was also extracted as a character in one of its two chapters.
+    item = {"item_name": "金箍棒", "item_type": "兵器", "action": "出现"}
+    for row in await db.execute_fetchall("SELECT id,fact_json FROM chapter_facts ORDER BY id"):
+        fact = json.loads(row["fact_json"])
+        if fact.get("item_events"):
+            fact["characters"].append({"name": "金箍棒"})
+        else:
+            fact["item_events"] = [item]
+        await db.execute("UPDATE chapter_facts SET fact_json=? WHERE id=?", (json.dumps(fact), row["id"]))
+    await db.commit()
+    base = f"/api/novels/{NOVEL}"
+
+    async def names(category):
+        rows = (await client.get(base + "/encyclopedia/entries", params={"category": category})).json()
+        return [e["name"] for e in rows["entries"]]
+
+    assert "金箍棒" in await names("person")
+    body = {"name": "金箍棒", "source": "person", "to": "item"}
+    for _ in range(2):
+        response = await client.post(base + "/entity-overrides/retype", json=body)
+        assert response.status_code == 200, response.text
+    assert "金箍棒" not in await names("person")
+    assert (await names("item")).count("金箍棒") == 1
+    assert (await client.get(base + "/entities/金箍棒?type=person")).json()["type"] == "item"
+    assert (await client.post(base + "/entity-overrides/retype",
+                              json={"name": "金箍棒", "source": "item", "to": "org"})).is_success
+    assert "金箍棒" not in await names("item")
+    assert "金箍棒" in await names("org")

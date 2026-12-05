@@ -94,7 +94,7 @@ export function AliasEditControls({ novelId, profile }: Props) {
     setBusy(true)
     setError(null)
     try {
-      await retypeEntity(novelId, profile.name, retypeTarget)
+      await retypeEntity(novelId, profile.name, retypeTarget, profile.type)
       setRetypeOpen(false)
       reset()
       // 改型后卡片路由到新类型的聚合视图

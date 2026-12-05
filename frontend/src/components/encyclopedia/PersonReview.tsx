@@ -7,7 +7,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Input } from "@/components/ui/input"
 import { novelPath } from "@/lib/novelPaths"
 
-const labels = { item: "物品", location: "地点", org: "组织", concept: "概念", species: "概念 · 种族", uncertain: "需要判断" }
+const labels = { person: "人物", item: "物品", location: "地点", org: "组织", concept: "概念", species: "概念 · 种族", uncertain: "需要判断" }
 interface RecordInfo {
   id: number
   provider: string
@@ -19,7 +19,7 @@ interface Review extends RecordInfo {
   selected?: string[]
   scanned: number
   candidates: number
-  suggestions: { name: string; target: keyof typeof labels; reason: string
+  suggestions: { name: string; source?: keyof typeof labels; source_types?: (keyof typeof labels)[]; target: keyof typeof labels; reason: string
     evidence: { chapter: number; start: number; text: string }[] }[]
 }
 const inputClass = "w-full rounded border bg-background px-2 py-1.5 text-sm"
@@ -82,8 +82,8 @@ export function PersonReview({ novelId, onClose, onChanged }: {
     <Dialog open onOpenChange={(open) => { if (!open) onClose() }}>
       <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-2xl">
         <DialogHeader>
-          <DialogTitle>人物分组校对</DialogTitle>
-          <DialogDescription>先将人物名称发给所选云模型，再用可疑词条的原文片段复核。确认后才修改百科。</DialogDescription>
+          <DialogTitle>百科分类校对</DialogTitle>
+          <DialogDescription>先将各分组的词条名称和当前类型发给云端模型，再用原文片段复核可疑词条。已手动修正的词条会跳过。确认后才修改百科。</DialogDescription>
         </DialogHeader>
         <fieldset disabled={!!busy} className="grid gap-3 sm:grid-cols-2">
           <label className="grid gap-1 text-sm">校对供应商
@@ -136,7 +136,7 @@ export function PersonReview({ novelId, onClose, onChanged }: {
               {review.status === "preview" && <input type="checkbox" disabled={!!busy || s.target === "uncertain"}
                 checked={selection.includes(s.name)} onChange={(e) => setSelection((old) =>
                   e.target.checked ? [...old, s.name] : old.filter((n) => n !== s.name))} />}
-              {s.name} · {labels[s.target]}
+              {s.name} · {(s.source_types ?? [s.source ?? "person"]).map((t) => labels[t]).join("、")} → {labels[s.target]}
               {review.selected?.includes(s.name) && <span className="text-xs">{review.status === "undone" ? "曾选中" : "已选用"}</span>}
             </label>
             <p className="text-sm">{s.reason}</p>

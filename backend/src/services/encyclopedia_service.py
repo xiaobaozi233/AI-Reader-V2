@@ -132,6 +132,7 @@ async def get_encyclopedia_entries(
     novel_id: str,
     category: str | None = None,
     sort_by: str = "name",
+    *, include_source_types: bool = False,
 ) -> list[dict]:
     """Get entity/concept entries for encyclopedia listing."""
     facts = await chapter_fact_store.get_all_chapter_facts(novel_id)
@@ -163,8 +164,14 @@ async def get_encyclopedia_entries(
 
     # Collect entries with first chapter and definition
     entries: dict[str, dict] = {}
+    source_types: dict[str, set[str]] = {}
     # Track chapters per entity for chapter_count
     entry_chapters: dict[str, set[int]] = {}
+
+    def record_chapter(name: str, source_type: str, chapter: int) -> None:
+        entry_chapters.setdefault(name, set()).add(chapter)
+        if include_source_types:
+            source_types.setdefault(name, set()).add(source_type)
 
     for fact_row in facts:
         fact = fact_row["fact"]
@@ -179,7 +186,7 @@ async def get_encyclopedia_entries(
                 continue
             if name not in retype_r and _is_generic_person(name) is not None:
                 continue  # collective/generic reference, not a character
-            entry_chapters.setdefault(name, set()).add(chapter_id)
+            record_chapter(name, "person", chapter_id)
             if name not in entries:
                 entries[name] = {
                     "name": name,
@@ -205,7 +212,7 @@ async def get_encyclopedia_entries(
             name = alias_map.get(name, name)
             if not matches_category(name, "location"):
                 continue
-            entry_chapters.setdefault(name, set()).add(chapter_id)
+            record_chapter(name, "location", chapter_id)
             if name not in entries:
                 entries[name] = {
                     "name": name,
@@ -223,7 +230,7 @@ async def get_encyclopedia_entries(
             name = alias_map.get(name, name)
             if not matches_category(name, "item"):
                 continue
-            entry_chapters.setdefault(name, set()).add(chapter_id)
+            record_chapter(name, "item", chapter_id)
             if name not in entries:
                 entries[name] = {
                     "name": name,
@@ -240,7 +247,7 @@ async def get_encyclopedia_entries(
             name = alias_map.get(name, name)
             if not matches_category(name, "org"):
                 continue
-            entry_chapters.setdefault(name, set()).add(chapter_id)
+            record_chapter(name, "org", chapter_id)
             if name not in entries:
                 entries[name] = {
                     "name": name,
@@ -261,7 +268,7 @@ async def get_encyclopedia_entries(
             name = c_renames.get(orig, orig)
             if not matches_category(name, "concept", cat):
                 continue
-            entry_chapters.setdefault(name, set()).add(chapter_id)
+            record_chapter(name, "species" if cat == "种族" else "concept", chapter_id)
             if name not in entries:
                 entries[name] = {
                     "name": name,
@@ -276,6 +283,8 @@ async def get_encyclopedia_entries(
     from src.extraction.fact_validator import get_name_variant_hint
     for name, entry in entries.items():
         entry["chapter_count"] = len(entry_chapters.get(name, set()))
+        if include_source_types:
+            entry["source_types"] = sorted(source_types[name])
         hint = get_name_variant_hint(name)
         if hint:
             entry["variant_hint"] = hint

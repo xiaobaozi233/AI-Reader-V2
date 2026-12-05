@@ -90,13 +90,23 @@ async def find_evidence(novel_id, suspects, aliases):
         async for row in cursor:
             content = row["content"]
             terms_by_name = defaultdict(set)
-            for person in json.loads(row["fact_json"]).get("characters", []):
-                raw = person.get("name", "")
-                name = aliases.get(raw, raw)
-                if name in suspects:
-                    terms_by_name[name].update(
-                        [raw, name, *(person.get("new_aliases") or [])]
+            fact = json.loads(row["fact_json"])
+            for collection, key in (
+                ("characters", "name"),
+                ("locations", "name"),
+                ("item_events", "item_name"),
+                ("org_events", "org_name"),
+                ("new_concepts", "name"),
+            ):
+                for entry in fact.get(collection, []):
+                    raw = entry.get(key, "")
+                    name = (
+                        raw if collection == "new_concepts" else aliases.get(raw, raw)
                     )
+                    if name in suspects:
+                        terms_by_name[name].update(
+                            [raw, name, *(entry.get("new_aliases") or [])]
+                        )
             for name, terms in terms_by_name.items():
                 positions = sorted(
                     {
@@ -132,34 +142,44 @@ async def find_evidence(novel_id, suspects, aliases):
 async def scan(novel_id, provider, model, client):
     async with database() as conn:
         stamp = await revision(conn, novel_id)
-    people = await get_encyclopedia_entries(novel_id, "person")
+    entries = await get_encyclopedia_entries(novel_id, include_source_types=True)
     aliases = await build_alias_map(novel_id)
     protected = set()
     for edit in await entity_override_store.load_overrides(novel_id):
         data = edit["override_json"]
         for term in [
             edit["override_key"],
-            data.get("to"),
+            data.get("to")
+            if edit["override_type"]
+            in {"entity_rename", "concept_rename", "alias_split"}
+            else None,
             data.get("canonical"),
             *data.get("members", []),
             *data.get("aliases", []),
         ]:
             if isinstance(term, str):
                 protected.add(aliases.get(term, term))
-    names = [
-        e["name"] for e in people if not e.get("edited") and e["name"] not in protected
-    ]
+    sources = {
+        e["name"]: "species"
+        if e["type"] == "concept" and e["category"] == "种族"
+        else e["type"]
+        for e in entries
+        if not e.get("edited") and e["name"] not in protected
+    }
+    groups = {e["name"]: e["source_types"] for e in entries if e["name"] in sources}
+    names = list(sources)
     candidates = []
     for i in range(0, len(names), 60):
         batch = names[i : i + 60]
         reply = await ask(
             client,
             Candidates,
-            "初筛人物名单。仅选出名字疑似物品、组织、地点、种族或概念的原名单词条。"
+            "初筛百科词条。按名称和当前类型，选出可能归错类的原名单词条。"
+            "person 人物、location 地点、item 物品、org 组织、concept 概念、species 种族。"
             "不要改名或补充词条。允许空名单。",
-            batch,
+            [{"name": n, "type": sources[n]} for n in batch],
         )
-        candidates.extend(n for n in batch if n in reply.names)
+        candidates.extend(n for n in batch if n in reply.names or len(groups[n]) > 1)
     excerpts = await find_evidence(novel_id, set(candidates), aliases)
     suggestions = []
     for i in range(0, len(candidates), 8):
@@ -184,10 +204,12 @@ async def scan(novel_id, provider, model, client):
             cited = list(dict.fromkeys(v.evidence)) if v else []
             valid = bool(cited) and all(1 <= j <= len(refs) for j in cited)
             target = v.target if v and valid else "uncertain"
-            if target != "person":
+            if target != sources[name] or len(groups[name]) > 1:
                 suggestions.append(
                     {
                         "name": name,
+                        "source": sources[name],
+                        "source_types": groups[name],
                         "target": target,
                         "reason": v.reason if v and valid else "缺少可核验的原文依据",
                         "evidence": [refs[j - 1] for j in cited] if valid else refs,
@@ -268,15 +290,19 @@ async def change(novel_id, batch_id, names=None):
             for name in sorted(selected):
                 s = allowed[name]
                 species = s["target"] == "species"
+                source = s.get("source", "person")
+                source = "concept" if source == "species" else source
                 data = {
-                    "from": "person",
+                    "from": source,
                     "to": "concept" if species else s["target"],
                     "review_stamp": result["stamp"],
-                    "auto_snapshot": {"type": "person"},
+                    "auto_snapshot": {"type": source},
                     "evidence": s["evidence"],
                 }
                 if species:
                     data["category"] = "种族"
+                elif s.get("source") == "species" and s["target"] == "concept":
+                    data["category"] = "其他"
                 await conn.execute(
                     "INSERT INTO entity_overrides(novel_id,override_type,override_key,override_json) "
                     "VALUES (?,'entity_retype',?,?)",

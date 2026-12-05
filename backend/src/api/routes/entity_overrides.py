@@ -48,6 +48,7 @@ class HideRequest(BaseModel):
 
 
 class RetypeRequest(BaseModel):
+    source: str | None = None  # Type displayed by the calling card
     name: str                # entity name (alias OK — resolved to canonical)
     to: str                  # person | location | item | org | concept
 
@@ -92,7 +93,8 @@ async def list_overrides(novel_id: str):
                 o["conflict"] = True
                 o["conflict_reason"] = "实体在当前分析结果中已不存在"
             elif o["override_type"] == "entity_retype":
-                snap_from = (o.get("override_json") or {}).get("from")
+                data = o.get("override_json") or {}
+                snap_from = (data.get("auto_snapshot") or {}).get("type", data.get("from"))
                 if snap_from and snap_from != auto_type:
                     o["conflict"] = True
                     o["conflict_reason"] = (
@@ -263,17 +265,25 @@ async def retype_entity(novel_id: str, body: RetypeRequest):
     if auto_type is None:
         raise HTTPException(status_code=400, detail="实体不存在")
     # 与当前生效类型比较(可能已被改型过一次),避免无意义的重复写入
-    from src.services.entity_visibility import get_visibility_overrides
+    from src.services.entity_visibility import expand_retype, get_visibility_overrides
 
     _, retype_map = await get_visibility_overrides(novel_id)
-    effective = retype_map.get(canonical, auto_type)
-    if to == effective:
+    override = expand_retype(alias_map, retype_map).get(canonical)
+    if body.source is not None and body.source not in VALID_RETYPES:
+        raise HTTPException(status_code=400, detail="不支持的来源类型")
+    # The same name can have facts in multiple groups. A card shows its
+    # group's type, while the automatic baseline uses chapter-count voting.
+    if override == to and body.source and body.source != to:
+        return {"status": "ok"}
+    if override and body.source and override != body.source:
+        raise HTTPException(status_code=409, detail="类型已更改，请重新打开词条")
+    if to == (override or body.source or auto_type):
         raise HTTPException(status_code=400, detail="新类型与当前类型相同")
     oid = await entity_override_store.save_override(
         novel_id,
         "entity_retype",
         canonical,
-        {"from": auto_type, "to": to, "auto_snapshot": {"type": auto_type}},
+        {"from": override or body.source or auto_type, "to": to, "auto_snapshot": {"type": auto_type}},
     )
     await _invalidate_views(novel_id)
     return {"status": "ok", "override_id": oid}

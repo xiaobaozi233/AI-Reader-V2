@@ -3,6 +3,7 @@ import { useNavigate, useParams } from "react-router-dom"
 import { useVirtualizer } from "@tanstack/react-virtual"
 import { fetchEncyclopediaStats, fetchEncyclopediaEntries, fetchConceptDetail, fetchLocationConflicts, fetchWorldStructure, rebuildHierarchy, applyHierarchyChanges, conceptRename, conceptRecategory, conceptDelete } from "@/api/client"
 import type { WorldStructureData } from "@/api/types"
+import { isTauri } from "@/api/sidecarBridge"
 import { novelPath } from "@/lib/novelPaths"
 import type { HierarchyRebuildResult } from "@/api/types"
 import { useEntityCardStore } from "@/stores/entityCardStore"
@@ -270,7 +271,7 @@ export default function EncyclopediaPage() {
   })
 
   const handleEntryClick = useCallback(
-    (entry: EncEntry) => {
+    (entry: Pick<EncEntry, "name" | "type">) => {
       if (entry.type === "concept") {
         // Show concept detail
         if (!novelId) return
@@ -388,7 +389,7 @@ export default function EncyclopediaPage() {
         <div ref={listContainerRef} className="flex-1 overflow-auto">
           {/* Sort controls */}
           <div className={cn("flex items-center gap-2 border-b px-4 py-2 sticky top-0 bg-background z-10", (activeCategory === "__worldview__" || activeCategory === "__myedits__") && "hidden")}>
-            {activeCategory === "person" && <Button size="xs" variant="outline" onClick={() => setPersonReviewOpen(true)}>AI 校对人物</Button>}
+            <Button size="xs" variant="outline" onClick={() => setPersonReviewOpen(true)}>AI 校对全部词条</Button>
             <span className="text-xs text-muted-foreground">排序</span>
             <Button
               variant={sortBy === "name" ? "default" : "outline"}
@@ -465,7 +466,11 @@ export default function EncyclopediaPage() {
           </div>
 
           {activeCategory === "__myedits__" ? (
-            <MyEditsPanel novelId={novelId!} onUndo={() => setRefreshKey((k) => k + 1)} onOpenEntity={(name) => openEntityCard(name, "person")} />
+            <MyEditsPanel novelId={novelId!} onUndo={() => useEntityCardStore.getState().refresh()} onOpenEntity={async (name) => {
+              const { entries } = await fetchEncyclopediaEntries(novelId!)
+              const entry = entries.find((e) => e.name === name)
+              if (entry) handleEntryClick(entry)
+            }} />
           ) : activeCategory === "__worldview__" ? (
             <div className="p-4 space-y-4">
               {!worldStructure ? (
@@ -816,7 +821,7 @@ export default function EncyclopediaPage() {
 
       {personReviewOpen && novelId && <PersonReview key={novelId} novelId={novelId} onClose={() => setPersonReviewOpen(false)}
         onChanged={() => { setRefreshKey((k) => k + 1); useEntityCardStore.getState().refresh() }} />}
-      {novelId && <EntityCardDrawer novelId={novelId} />}
+      {!isTauri && novelId && <EntityCardDrawer novelId={novelId} />}
 
       {/* Hierarchy changes preview Dialog */}
       <Dialog open={rebuildResult !== null} onOpenChange={(open) => { if (!open) setRebuildResult(null) }}>

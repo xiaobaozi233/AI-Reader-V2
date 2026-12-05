@@ -692,10 +692,10 @@ export function hideEntity(novelId: string, name: string) {
   )
 }
 
-export function retypeEntity(novelId: string, name: string, to: EntityType) {
-  return overrideRequest<{ status: string; override_id: number }>(
+export function retypeEntity(novelId: string, name: string, to: EntityType, source?: EntityType) {
+  return overrideRequest<{ status: string; override_id?: number }>(
     `/novels/${novelId}/entity-overrides/retype`,
-    { method: "POST", body: JSON.stringify({ name, to }) },
+    { method: "POST", body: JSON.stringify({ name, to, source }) },
   )
 }
 
