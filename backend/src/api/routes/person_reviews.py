@@ -69,6 +69,30 @@ async def history(novel_id: str):
     return await person_review.history(novel_id)
 
 
+@router.post("/jobs", status_code=202)
+async def start(novel_id: str, body: ReviewConfig):
+    await _require_novel(novel_id)
+    provider, client = await review_client(body)
+    try:
+        return person_review.start_job(novel_id, provider, body.model, client).snapshot()
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@router.get("/jobs/current")
+async def current(novel_id: str):
+    job = person_review.jobs.get(novel_id)
+    return job.snapshot() if job else None
+
+
+@router.post("/jobs/{job_id}/stop")
+async def stop(novel_id: str, job_id: str):
+    job = person_review.jobs.get(novel_id)
+    if not job or job.id != job_id:
+        raise HTTPException(404, "校对任务不存在")
+    return await person_review.stop_job(job)
+
+
 @router.get("/{batch_id}")
 async def detail(novel_id: str, batch_id: int):
     async with person_review.database() as conn:

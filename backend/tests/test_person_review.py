@@ -219,8 +219,95 @@ async def test_review_all_groups_with_original_evidence(api_client, monkeypatch)
 
     assert await types() == targets
     # Confirmed classifications stay protected even when the chapters conflict.
-    checked = (await client.post(BASE, json={"provider": "test", "model": "model"})).json()
+    checked = (
+        await client.post(BASE, json={"provider": "test", "model": "model"})
+    ).json()
     assert checked["scanned"] == checked["candidates"] == 0
     assert cloud.generate.await_count == 2
     assert (await client.post(path + "/undo")).json() == {"count": 5}
     assert await types() == sources
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interrupt", ["stop", "fail", "finish"])
+async def test_live_progress_keeps_confirmable_results(
+    api_client, monkeypatch, interrupt
+):
+    import asyncio
+
+    from src.services import person_review
+
+    client, db = api_client
+    await seed(db)
+    names = [f"玉石{i:02}" for i in range(10)]
+    await db.execute(
+        "UPDATE chapter_facts SET fact_json=?",
+        (json.dumps({"characters": [{"name": n} for n in names]}),),
+    )
+    await db.execute("UPDATE chapters SET content=?", ("、".join(names),))
+    await db.commit()
+    waiting, resume = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def generate(**kw):
+        data = json.loads(kw["prompt"])
+        calls.append(data)
+        if isinstance(data, list):
+            return {"names": names}, None
+        if len(calls) == 3:
+            waiting.set()
+            await resume.wait()
+            if interrupt == "fail":
+                raise RuntimeError("test upstream failure")
+        return {
+            "decisions": [
+                {"name": n, "target": "item", "reason": "有原文依据", "evidence": [1]}
+                for n in data
+            ]
+        }, None
+
+    cloud = AsyncMock()
+    cloud.generate.side_effect = generate
+    monkeypatch.setattr(
+        person_reviews, "review_client", AsyncMock(return_value=("test", cloud))
+    )
+    body = {"provider": "test", "model": "model"}
+    start = await client.post(BASE + "/jobs", json=body)
+    assert start.status_code == 202
+    await asyncio.wait_for(waiting.wait(), 5)
+    job = (await client.get(BASE + "/jobs/current")).json()
+    assert job["reviewed"] == 8 and job["candidates"] == job["screened"] == 10
+    assert job["status"] == "running"
+    assert (await client.post(BASE + "/jobs", json=body)).status_code == 409
+    path = f"{BASE}/{job['review_id']}"
+    assert (await client.post(path + "/apply", json={"names": names[:2]})).json() == {
+        "count": 2
+    }
+    if interrupt == "stop":
+        stopped = (await client.post(f"{BASE}/jobs/{job['id']}/stop")).json()
+        assert stopped["status"] == "stopped"
+    else:
+        task = person_review.jobs["review-book"].task
+        resume.set()
+        await asyncio.wait_for(task, 5)
+        assert (await client.get(BASE + "/jobs/current")).json()["status"] == (
+            "failed" if interrupt == "fail" else "completed"
+        )
+    result = (await client.get(path)).json()
+    assert (
+        result["reviewed"]
+        == len(result["suggestions"])
+        == (10 if interrupt == "finish" else 8)
+    )
+    assert result["selected"] == names[:2]
+    assert (await client.post(path + "/apply", json={"names": names[2:4]})).json() == {
+        "count": 2
+    }
+    assert (await client.get(path)).json()["applied_count"] == 4
+    await db.execute("UPDATE chapters SET content='新内容'")
+    await db.commit()
+    assert (
+        await client.post(path + "/apply", json={"names": names[4:5]})
+    ).status_code == 409
+    assert (await client.post(path + "/undo")).json() == {"count": 4}
+    assert len(calls) == 3
