@@ -311,3 +311,90 @@ async def test_live_progress_keeps_confirmable_results(
     ).status_code == 409
     assert (await client.post(path + "/undo")).json() == {"count": 4}
     assert len(calls) == 3
+
+
+@pytest.mark.asyncio
+async def test_batch_plan_usage_and_live_manual_classification(api_client, monkeypatch):
+    import asyncio
+
+    from src.infra.llm_client import LlmUsage, record_llm_usage
+    from src.services import person_review
+
+    client, db = api_client
+    await seed(db)
+    names = [f"宝物{i:02}" for i in range(61)]
+    await db.execute(
+        "UPDATE chapter_facts SET fact_json=?",
+        (json.dumps({"characters": [{"name": n} for n in names]}),),
+    )
+    await db.execute("UPDATE chapters SET content=?", ("，".join(names),))
+    await db.commit()
+    assert (await client.get(BASE + "/plan")).json() == {"total": 61, "batches": 2}
+    waiting, release = asyncio.Event(), asyncio.Event()
+
+    async def generate(**kwargs):
+        data = json.loads(kwargs["prompt"])
+        usage = LlmUsage(
+            prompt_tokens=100,
+            completion_tokens=20,
+            total_tokens=120,
+            cache_hit_tokens=10,
+        )
+        if isinstance(data, list):
+            if len(data) == 1:
+                waiting.set()
+                await release.wait()
+                # Upstream supplied token counts but its model output was invalid.
+                record_llm_usage("custom", usage)
+                raise ValueError("invalid JSON")
+            return {"names": [names[0]]}, usage
+        return {
+            "decisions": [
+                {
+                    "name": names[0],
+                    "target": "uncertain",
+                    "reason": "歧义",
+                    "evidence": [1],
+                }
+            ]
+        }, usage
+
+    cloud = AsyncMock()
+    cloud.generate.side_effect = generate
+    monkeypatch.setattr(
+        person_reviews, "review_client", AsyncMock(return_value=("test", cloud))
+    )
+    config = {
+        "provider": "test",
+        "model": "custom",
+        "input_price": 1.0,
+        "output_price": 2.0,
+    }
+    assert (await client.post(BASE + "/jobs", json=config)).status_code == 202
+    await asyncio.wait_for(waiting.wait(), 5)
+    job = (await client.get(BASE + "/jobs/current")).json()
+    assert (job["batch"], job["batches"], job["stage"]) == (2, 2, "名称初筛")
+    path = f"{BASE}/{job['review_id']}"
+    record = (await client.get(path)).json()
+    assert {s["batch"] for s in record["suggestions"]} == {1}
+    assert len(record["suggestions"]) == 60
+    assert record["meters"][0]["total"] == 240
+    for name, target in [(names[0], "species"), (names[0], "item"), (names[1], "org")]:
+        response = await client.post(
+            path + "/apply", json={"names": [name], "targets": {name: target}}
+        )
+        assert response.is_success, response.text
+    assert (
+        await client.post(
+            path + "/apply", json={"names": [names[-1]], "targets": {names[-1]: "item"}}
+        )
+    ).status_code == 409
+    worker = person_review.jobs["review-book"].task
+    release.set()
+    await asyncio.wait_for(worker, 5)
+    record = (await client.get(path)).json()
+    assert record["applied_count"] == 2
+    assert record["applied_targets"] == {names[0]: "item", names[1]: "org"}
+    assert [m["total"] for m in record["meters"]] == [240, 120]
+    assert sum(m["usd"] for m in record["meters"]) == pytest.approx(0.00042)
+    assert (await client.post(path + "/undo")).json() == {"count": 2}

@@ -107,6 +107,11 @@ class CostEstimate:
     output_price_per_1m: float
 
 
+def known_pricing(model: str) -> tuple[float, float] | None:
+    """Exact published entry in the bundled table; never guess a proxy's price."""
+    return _PRICING.get(model)
+
+
 def get_pricing(model: str) -> tuple[float, float]:
     """Get (input_per_1m, output_per_1m) pricing for a model."""
     # Try exact match first

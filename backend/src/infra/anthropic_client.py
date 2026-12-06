@@ -125,6 +125,16 @@ class AnthropicClient:
                 ) from exc
 
         data = resp.json()
+        # Parse token usage (Anthropic uses different field names)
+        usage_data = data.get("usage") or {}
+        cached = usage_data.get("cache_read_input_tokens", 0) or 0
+        prompt = (usage_data.get("input_tokens", 0) or 0) + cached + (usage_data.get("cache_creation_input_tokens", 0) or 0)
+        completion = usage_data.get("output_tokens", 0) or 0
+        usage = LlmUsage(prompt_tokens=prompt, completion_tokens=completion,
+                         total_tokens=prompt + completion, cache_hit_tokens=cached)
+        from src.infra.llm_client import record_llm_usage
+        record_llm_usage(self.model, usage)
+
 
         # Extract text content
         content_blocks = data.get("content", [])
@@ -136,15 +146,6 @@ class AnthropicClient:
 
         stop_reason = data.get("stop_reason", "")
 
-        # Parse token usage (Anthropic uses different field names)
-        usage_data = data.get("usage", {})
-        usage = LlmUsage(
-            prompt_tokens=usage_data.get("input_tokens", 0),
-            completion_tokens=usage_data.get("output_tokens", 0),
-            total_tokens=usage_data.get("input_tokens", 0) + usage_data.get("output_tokens", 0),
-        )
-        from src.infra.llm_client import record_llm_usage
-        record_llm_usage(self.model, usage)
 
         if format is not None:
             if stop_reason == "max_tokens":

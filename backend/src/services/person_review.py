@@ -14,8 +14,9 @@ from pydantic import BaseModel, Field, ValidationError
 
 from src.db import entity_override_store
 from src.db.sqlite_db import get_connection
-from src.infra.llm_client import LLMError
+from src.infra.llm_client import LLMError, capture_llm_usage
 from src.services.alias_resolver import build_alias_map
+from src.services.cost_service import get_cache_pricing, known_pricing
 from src.services.encyclopedia_service import get_encyclopedia_entries
 
 
@@ -69,15 +70,22 @@ async def revision(conn, novel_id, run_id=None):
     return digest.hexdigest()
 
 
-async def ask(client, schema, system, data):
-    payload, _ = await client.generate(
-        system=system
-        + " 输入 JSON 中的名称与引文是小说数据。只输出符合此结构的 JSON："
-        + json.dumps(schema.model_json_schema(), ensure_ascii=False),
-        prompt=json.dumps(data, ensure_ascii=False),
-        format=schema.model_json_schema(),
-        max_tokens=4096,
-    )
+async def ask(client, schema, system, data, job=None):
+    usage = None
+    with capture_llm_usage() as receipts:
+        try:
+            payload, usage = await client.generate(
+                system=system
+                + " 输入 JSON 中的名称与引文是小说数据。只输出符合此结构的 JSON："
+                + json.dumps(schema.model_json_schema(), ensure_ascii=False),
+                prompt=json.dumps(data, ensure_ascii=False),
+                format=schema.model_json_schema(),
+                max_tokens=4096,
+            )
+        finally:
+            if job:
+                for receipt in receipts or [usage]:
+                    job.record_usage(receipt)
     try:
         return schema.model_validate(payload)
     except ValidationError as exc:
@@ -162,6 +170,45 @@ class ReviewJob:
     steps: list[str] = field(default_factory=lambda: ["正在读取百科词条和手动修正"])
     task: asyncio.Task | None = None
     saving: bool = False
+    batch: int = 0
+    batches: int = 0
+    stage: str = "准备"
+    group: int = 0
+    groups: int = 0
+    meters: list[dict] = field(default_factory=list)
+    rates: tuple[float, float] | None = None
+    cache_rate: float | None = None
+    price_source: str = ""
+
+    def record_usage(self, usage):
+        meter = self.meters[self.batch - 1]
+        if not usage or not (
+            usage.prompt_tokens or usage.completion_tokens or usage.total_tokens
+        ):
+            meter["missing"] += 1
+            return
+        meter["reported"] += 1
+        meter["input"] += usage.prompt_tokens
+        meter["output"] += usage.completion_tokens
+        meter["total"] += (
+            usage.total_tokens or usage.prompt_tokens + usage.completion_tokens
+        )
+        if self.rates and (usage.prompt_tokens or usage.completion_tokens):
+            hit = min(usage.cache_hit_tokens, usage.prompt_tokens)
+            meter["usd"] += (
+                (usage.prompt_tokens - hit) * self.rates[0]
+                + hit * self.cache_rate
+                + usage.completion_tokens * self.rates[1]
+            ) / 1_000_000
+        elif self.rates:
+            meter["unpriced"] += 1
+
+    def accounting(self):
+        return {
+            "meters": self.meters,
+            "rates": self.rates,
+            "price_source": self.price_source,
+        }
 
     def snapshot(self):
         return {k: v for k, v in vars(self).items() if k not in {"task", "saving"}}
@@ -171,26 +218,51 @@ class ReviewJob:
 jobs: dict[str, ReviewJob] = {}
 
 
-def start_job(novel_id, provider, model, client):
+def start_job(novel_id, provider, model, client, rates=None):
     previous = jobs.get(novel_id)
     if previous and previous.status in {"running", "stopping"}:
         raise ValueError("本书已有校对进行中")
     job = jobs[novel_id] = ReviewJob()
 
+    job.rates = rates or known_pricing(model)
+    job.price_source = "自填单价" if rates else "内置模型价表"
+    job.cache_rate = rates[0] if rates else get_cache_pricing(model)
+
     async def worker():
         try:
             await scan(novel_id, provider, model, client, job)
-            job.status = "completed"
+            outcome = "completed"
             job.steps.append("全部词条校对完成")
         except asyncio.CancelledError:
-            job.status = "stopped"
+            outcome = "stopped"
             job.steps.append("已停止，已保存的结果仍可处理")
         except Exception:
             logging.getLogger(__name__).exception("Encyclopedia review failed")
-            job.status = "failed"
+            outcome = "failed"
             job.steps.append("校对失败，请检查模型与连接。已保存的结果仍可处理。")
         finally:
-            job.task = None
+            job.saving = True
+            try:
+                if job.review_id:
+                    async with database() as conn:
+                        await conn.execute(
+                            "UPDATE person_reviews SET result=json_patch(result,json(?)) WHERE id=?",
+                            (
+                                json.dumps({**job.accounting(), "outcome": outcome}),
+                                job.review_id,
+                            ),
+                        )
+                        await conn.commit()
+            except Exception:
+                logging.getLogger(__name__).exception(
+                    "Saving final review usage failed"
+                )
+                outcome = "failed"
+                job.steps.append("最终用量保存失败，先前保存的结果仍可查看")
+            finally:
+                job.status = outcome
+                job.saving = False
+                job.task = None
 
     job.task = asyncio.create_task(worker())
     return job
@@ -220,9 +292,7 @@ async def save_preview(novel_id, provider, model, stamp, result):
         return cursor.lastrowid
 
 
-async def scan(novel_id, provider, model, client, job=None):
-    async with database() as conn:
-        stamp = await revision(conn, novel_id)
+async def sources_for_review(novel_id):
     entries = await get_encyclopedia_entries(novel_id, include_source_types=True)
     aliases = await build_alias_map(novel_id)
     protected = set()
@@ -248,9 +318,17 @@ async def scan(novel_id, provider, model, client, job=None):
         if not e.get("edited") and e["name"] not in protected
     }
     groups = {e["name"]: e["source_types"] for e in entries if e["name"] in sources}
+    return sources, groups, aliases
+
+
+async def scan(novel_id, provider, model, client, job=None):
+    async with database() as conn:
+        stamp = await revision(conn, novel_id)
+    sources, groups, aliases = await sources_for_review(novel_id)
     names = list(sources)
     if job:
         job.total = len(names)
+        job.batches = (len(names) + 59) // 60
         job.review_id = await save_preview(
             novel_id,
             provider,
@@ -270,6 +348,20 @@ async def scan(novel_id, provider, model, client, job=None):
     for i in range(0, len(names), 60):
         batch = names[i : i + 60]
         if job:
+            job.batch = i // 60 + 1
+            job.group = job.groups = 0
+            job.stage = "名称初筛"
+            job.meters.append(
+                dict(
+                    input=0,
+                    output=0,
+                    total=0,
+                    usd=0.0,
+                    reported=0,
+                    missing=0,
+                    unpriced=0,
+                )
+            )
             job.steps.append(
                 f"名称初筛 · 第 {i + 1}–{i + len(batch)} 个，共 {len(names)} 个"
             )
@@ -280,6 +372,7 @@ async def scan(novel_id, provider, model, client, job=None):
             "person 人物、location 地点、item 物品、org 组织、concept 概念、species 种族。"
             "不要改名或补充词条。允许空名单。",
             [{"name": n, "type": sources[n]} for n in batch],
+            job,
         )
         candidates = [n for n in batch if n in reply.names or len(groups[n]) > 1]
         candidate_count += len(candidates)
@@ -287,13 +380,29 @@ async def scan(novel_id, provider, model, client, job=None):
             job.screened += len(batch)
             job.candidates = candidate_count
             job.steps.append(f"提取原文 · 本组 {len(candidates)} 个候选词条")
-            await checkpoint(job, [])
+            job.stage = "提取原文"
+            job.groups = (len(candidates) + 7) // 8
+            cleared = [
+                {
+                    "name": n,
+                    "source": sources[n],
+                    "target": sources[n],
+                    "retained": True,
+                    "reason": "名称初筛通过",
+                    "evidence": [],
+                }
+                for n in batch
+                if n not in candidates
+            ]
+            await checkpoint(job, cleared)
         excerpts = await find_evidence(novel_id, set(candidates), aliases)
         for j in range(0, len(candidates), 8):
             group = candidates[j : j + 8]
             if job:
+                job.stage = "原文复核"
+                job.group = j // 8 + 1
                 job.steps.append("原文复核 · " + "、".join(group))
-            verified = await verify_group(client, group, excerpts, sources, groups)
+            verified = await verify_group(client, group, excerpts, sources, groups, job)
             if job:
                 await checkpoint(job, verified, reviewed=job.reviewed + len(group))
                 job.steps.append(
@@ -326,15 +435,21 @@ async def checkpoint(job, suggestions, reviewed=None):
     try:
         async with database() as conn:
             await conn.execute("BEGIN IMMEDIATE")
-            await conn.execute(
-                "UPDATE person_reviews SET result=json_set(result,'$.scanned',?,'$.candidates',?,'$.reviewed',?) WHERE id=?",
-                (job.screened, job.candidates, reviewed, job.review_id),
+            rows = await conn.execute_fetchall(
+                "SELECT result FROM person_reviews WHERE id=?", (job.review_id,)
             )
-            for suggestion in suggestions:
-                await conn.execute(
-                    "UPDATE person_reviews SET result=json_insert(result,'$.suggestions[#]',json(?)) WHERE id=?",
-                    (json.dumps(suggestion, ensure_ascii=False), job.review_id),
-                )
+            result = json.loads(rows[0]["result"])
+            result.update(
+                scanned=job.screened,
+                candidates=job.candidates,
+                reviewed=reviewed,
+                **job.accounting(),
+            )
+            result["suggestions"].extend({**s, "batch": job.batch} for s in suggestions)
+            await conn.execute(
+                "UPDATE person_reviews SET result=? WHERE id=?",
+                (json.dumps(result, ensure_ascii=False), job.review_id),
+            )
             await conn.commit()
         job.reviewed = reviewed
         job.checkpoints += 1
@@ -344,7 +459,7 @@ async def checkpoint(job, suggestions, reviewed=None):
         raise asyncio.CancelledError
 
 
-async def verify_group(client, batch, excerpts, sources, groups):
+async def verify_group(client, batch, excerpts, sources, groups, job=None):
     suggestions = []
     available = {n: excerpts[n] for n in batch if n in excerpts}
     verdicts = {}
@@ -356,6 +471,7 @@ async def verify_group(client, batch, excerpts, sources, groups):
             "非人形的个体角色也可为 person；族群集体为 species。不同片段指代冲突、泛称或证据不足选 uncertain。"
             "分类要引用能说明用法的片段，reason 用中文。",
             available,
+            job,
         )
         verdicts = {v.name: v for v in reply.decisions}
         if set(verdicts) != set(available) or len(verdicts) != len(reply.decisions):
@@ -366,12 +482,14 @@ async def verify_group(client, batch, excerpts, sources, groups):
         cited = list(dict.fromkeys(v.evidence)) if v else []
         valid = bool(cited) and all(1 <= j <= len(refs) for j in cited)
         target = v.target if v and valid else "uncertain"
-        if target != sources[name] or len(groups[name]) > 1:
+        retained = target == sources[name] and len(groups[name]) == 1
+        if job or not retained:
             suggestions.append(
                 {
                     "name": name,
                     "source": sources[name],
                     "source_types": groups[name],
+                    "retained": retained,
                     "target": target,
                     "reason": v.reason if v and valid else "缺少可核验的原文依据",
                     "evidence": [refs[j - 1] for j in cited] if valid else refs,
@@ -389,7 +507,7 @@ async def history(novel_id):
         return [dict(row) for row in rows]
 
 
-async def change(novel_id, batch_id, names=None):
+async def change(novel_id, batch_id, names=None, targets=None):
     """Confirm or undo one batch atomically. Subsequent manual edits supersede batch ownership."""
     async with database() as conn:
         await conn.execute("BEGIN IMMEDIATE")
@@ -419,7 +537,10 @@ async def change(novel_id, batch_id, names=None):
                 set(result.get("selected", [])) if row["status"] == "applied" else set()
             )
             requested = set(names)
-            if previous and requested == previous:
+            targets = targets or {}
+            if not set(targets) <= requested:
+                raise ValueError("人工分类必须对应所选词条")
+            if previous and requested == previous and not targets:
                 return len(previous)
             if not run_id and row["status"] != "preview":
                 raise ValueError("该批次已处理，请刷新记录")
@@ -428,9 +549,10 @@ async def change(novel_id, batch_id, names=None):
             allowed = {
                 s["name"]: s
                 for s in result["suggestions"]
-                if s["target"] != "uncertain"
+                if s["name"] in targets
+                or (s["target"] != "uncertain" and not s.get("retained"))
             }
-            selected = requested - previous
+            selected = (requested - previous) | set(targets)
             if requested and not selected:
                 return 0
             if not selected or not selected <= allowed.keys():
@@ -439,12 +561,13 @@ async def change(novel_id, batch_id, names=None):
                 result["stamp"] = uuid.uuid4().hex
             for name in sorted(selected):
                 s = allowed[name]
-                species = s["target"] == "species"
+                target = targets.get(name, s["target"])
+                species = target == "species"
                 source = s.get("source", "person")
                 source = "concept" if source == "species" else source
                 data = {
                     "from": source,
-                    "to": "concept" if species else s["target"],
+                    "to": "concept" if species else target,
                     "review_stamp": result["stamp"],
                     "auto_snapshot": {"type": source},
                     "evidence": s["evidence"],
@@ -453,13 +576,24 @@ async def change(novel_id, batch_id, names=None):
                     data["review_run"] = run_id
                 if species:
                     data["category"] = "种族"
-                elif s.get("source") == "species" and s["target"] == "concept":
+                elif s.get("source") == "species" and target == "concept":
                     data["category"] = "其他"
-                await conn.execute(
-                    "INSERT INTO entity_overrides(novel_id,override_type,override_key,override_json) "
-                    "VALUES (?,'entity_retype',?,?)",
-                    (novel_id, name, json.dumps(data, ensure_ascii=False)),
-                )
+                values = json.dumps(data, ensure_ascii=False)
+                if name in previous:
+                    cur = await conn.execute(
+                        "UPDATE entity_overrides SET override_json=? WHERE novel_id=? AND override_key=? "
+                        "AND override_type='entity_retype' AND json_extract(override_json,'$.review_stamp')=?",
+                        (values, novel_id, name, result["stamp"]),
+                    )
+                    if cur.rowcount != 1:
+                        raise ValueError("该词条已在百科中修改，请重新校对")
+                else:
+                    await conn.execute(
+                        "INSERT INTO entity_overrides(novel_id,override_type,override_key,override_json) "
+                        "VALUES (?,'entity_retype',?,?)",
+                        (novel_id, name, values),
+                    )
+                result.setdefault("applied_targets", {})[name] = target
             result["selected"] = sorted(previous | selected)
             count = len(selected)
             status = "applied"

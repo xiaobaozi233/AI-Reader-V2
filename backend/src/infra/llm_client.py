@@ -39,6 +39,20 @@ logger = logging.getLogger(__name__)
 _USAGE_STAGE: ContextVar[str] = ContextVar("llm_usage_stage", default="other")
 
 
+_USAGE_CAPTURE: ContextVar[list | None] = ContextVar("llm_usage_capture", default=None)
+
+
+@contextmanager
+def capture_llm_usage():
+    """Keep provider receipts even if the following JSON decoding fails."""
+    receipts = []
+    token = _USAGE_CAPTURE.set(receipts)
+    try:
+        yield receipts
+    finally:
+        _USAGE_CAPTURE.reset(token)
+
+
 @contextmanager
 def llm_stage(stage: str):
     """Tag the LLM calls made inside this block (contextvar — async-safe)."""
@@ -58,6 +72,9 @@ def record_llm_usage(model: str, usage: LlmUsage) -> None:
 
     Never raises: usage logging must not break an analysis.
     """
+    receipts = _USAGE_CAPTURE.get()
+    if receipts is not None:
+        receipts.append(usage)
     path = os.environ.get("AI_READER_LLM_USAGE_LOG", "").strip()
     if not path:
         return

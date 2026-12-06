@@ -12,6 +12,8 @@ it("waits for evidence review and explicit selection before applying; allows bat
   ] })
   vi.mocked(fetchCloudConfig).mockResolvedValue({ provider: "", base_url: "", model: "", has_api_key: false, api_key_masked: "" })
   const job = { id: "run1", status: "running", review_id: 1, steps: ["复核第二组"],
+    batch: 1, batches: 1, group: 2, groups: 2, stage: "原文复核",
+    meters: [{input: 100, output: 20, total: 120, usd: 0.005, reported: 2, missing: 0, unpriced: 0}], rates: [1, 2], price_source: "自填单价",
     total: 6, screened: 6, candidates: 3, reviewed: 2, checkpoints: 1 }
   const record = {
     id: 1, model: "review-model", provider: "test", status: "preview", scanned: 6, candidates: 3,
@@ -23,6 +25,7 @@ it("waits for evidence review and explicit selection before applying; allows bat
   }
   let started = false
   vi.mocked(apiFetch).mockImplementation(async (path) => {
+    if (path.endsWith("/plan")) return {total: 6, batches: 1}
     if (path.endsWith("/jobs")) { started = true; return { ...job } }
     if (path.endsWith("/jobs/current")) return started ? { ...job } : null
     if (path.endsWith("/stop")) { job.status = "stopped"; return { ...job } }
@@ -37,8 +40,11 @@ it("waits for evidence review and explicit selection before applying; allows bat
   const changed = vi.fn()
   render(<MemoryRouter><PersonReview novelId="demo" onClose={vi.fn()} onChanged={changed} /></MemoryRouter>)
   await screen.findByDisplayValue("review-model")
+  expect(await screen.findByText(/待校对 6 个词条/)).toBeInTheDocument()
   fireEvent.click(screen.getByRole("button", { name: "开始校对" }))
   expect(await screen.findByRole("link", { name: "第 30 章" })).toBeInTheDocument()
+  expect(screen.getByText(/当前第 1 \/ 1 批/)).toBeInTheDocument()
+  expect(screen.getByText(/US\$ 0.005000/)).toBeInTheDocument()
   expect(screen.getByRole("button", { name: "确认应用所选 0 条" })).toBeDisabled()
   expect(screen.getByRole("checkbox", { name: /青石印.*地点.*物品/ })).toBeEnabled()
   expect(screen.getByText("章节分类冲突：人物、地点")).toBeInTheDocument()
@@ -52,6 +58,10 @@ it("waits for evidence review and explicit selection before applying; allows bat
   expect(await screen.findByText("复核第二组", { selector: "p" })).toBeInTheDocument()
   fireEvent.click(screen.getByRole("button", { name: "停止校对" }))
   expect(await screen.findByText("已停止")).toBeInTheDocument()
-  fireEvent.click(screen.getByRole("button", { name: /撤销本批修正/ }))
-  await waitFor(() => expect(changed).toHaveBeenCalledTimes(2))
+  fireEvent.change(screen.getByRole("combobox", {name: "调整青石印的分类"}), {target: {value: "org"}})
+  fireEvent.click(screen.getAllByRole("button", {name: "保存分类"})[0])
+  await waitFor(() => expect(apiFetch).toHaveBeenCalledWith("/novels/demo/person-reviews/1/apply",
+    {method: "POST", body: JSON.stringify({names: ["青石印"], targets: {"青石印": "org"}})}))
+  fireEvent.click(await screen.findByRole("button", { name: /撤销本次校对的全部修正/ }))
+  await waitFor(() => expect(changed).toHaveBeenCalledTimes(3))
 })

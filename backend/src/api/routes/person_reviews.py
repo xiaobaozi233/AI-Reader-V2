@@ -1,6 +1,7 @@
 """Human-confirmed cloud review of encyclopedia entry classifications."""
 
 import json
+from typing import Literal
 
 import httpx
 from fastapi import APIRouter, HTTPException
@@ -24,10 +25,15 @@ class ReviewConfig(BaseModel):
     provider: str
     model: str = Field(min_length=1)
     api_key: SecretStr | None = None
+    input_price: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    output_price: float | None = Field(default=None, ge=0, allow_inf_nan=False)
 
 
 class ConfirmSelection(BaseModel):
     names: list[str] = Field(min_length=1)
+    targets: dict[
+        str, Literal["person", "item", "org", "location", "concept", "species"]
+    ] = Field(default_factory=dict)
 
 
 async def review_client(config: ReviewConfig):
@@ -69,12 +75,25 @@ async def history(novel_id: str):
     return await person_review.history(novel_id)
 
 
+@router.get("/plan")
+async def plan(novel_id: str):
+    sources, _, _ = await person_review.sources_for_review(novel_id)
+    return {"total": len(sources), "batches": (len(sources) + 59) // 60}
+
+
 @router.post("/jobs", status_code=202)
 async def start(novel_id: str, body: ReviewConfig):
     await _require_novel(novel_id)
     provider, client = await review_client(body)
+    if (body.input_price is None) != (body.output_price is None):
+        raise HTTPException(422, "请同时填写输入和输出单价")
+    rates = (
+        (body.input_price, body.output_price) if body.input_price is not None else None
+    )
     try:
-        return person_review.start_job(novel_id, provider, body.model, client).snapshot()
+        return person_review.start_job(
+            novel_id, provider, body.model, client, rates
+        ).snapshot()
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
 
@@ -106,9 +125,9 @@ async def detail(novel_id: str, batch_id: int):
     return {**json.loads(row.pop("result")), **row}
 
 
-async def update(novel_id: str, batch_id: int, names=None):
+async def update(novel_id: str, batch_id: int, names=None, targets=None):
     try:
-        count = await person_review.change(novel_id, batch_id, names)
+        count = await person_review.change(novel_id, batch_id, names, targets)
     except KeyError as exc:
         raise HTTPException(404, "校对记录不存在") from exc
     except ValueError as exc:
@@ -119,7 +138,7 @@ async def update(novel_id: str, batch_id: int, names=None):
 
 @router.post("/{batch_id}/apply")
 async def apply(novel_id: str, batch_id: int, body: ConfirmSelection):
-    return await update(novel_id, batch_id, body.names)
+    return await update(novel_id, batch_id, body.names, body.targets)
 
 
 @router.post("/{batch_id}/undo")
