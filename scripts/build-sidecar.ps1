@@ -49,6 +49,9 @@ if (-not (Test-Path $GeoDb)) {
 
 Write-Host ">> Running PyInstaller..."
 uv run pyinstaller ai-reader-sidecar.spec --noconfirm --clean
+if ($LASTEXITCODE -ne 0) {
+    throw "PyInstaller failed with exit code $LASTEXITCODE"
+}
 
 $DistBin = Join-Path $BackendDir "dist" "ai-reader-sidecar.exe"
 
