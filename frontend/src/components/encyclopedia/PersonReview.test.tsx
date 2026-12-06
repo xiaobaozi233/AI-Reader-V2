@@ -88,3 +88,34 @@ it("offers the saved checkpoint after reopening and continues the original recor
     method: "POST", body: JSON.stringify({provider: "test", model: "original-model", api_key: null, resume_id: 12}),
   })
 })
+
+it("applies all eligible finished batches in one click and preserves selections across batch navigation", async () => {
+  const entry = (name: string, batch: number, target = "item", retained = false) =>
+    ({name, batch, source: "person", target, retained, reason: "已复核", evidence: []})
+  const record = { id: 21, run_id: "job", provider: "test", model: "model", total: 62, scanned: 62,
+    status: "applied", selected: ["已处理"], applied_count: 1, reviewed: 5, candidates: 5, meters: [],
+    suggestions: [entry("玉佩", 1), entry("已处理", 1), entry("青石剑", 2),
+      entry("待判断", 2, "uncertain"), entry("原类正确", 2, "person", true)] }
+  const apply = vi.fn()
+  vi.mocked(fetchCloudProviders).mockResolvedValue({providers: []})
+  vi.mocked(fetchCloudConfig).mockResolvedValue({provider: "", base_url: "", model: "", has_api_key: false, api_key_masked: ""})
+  vi.mocked(apiFetch).mockImplementation(async (path, init) => {
+    if (path.endsWith("/jobs/current")) return null
+    if (path.endsWith("/plan")) return {total: 62, batches: 2}
+    if (path.endsWith("/21")) return record
+    if (path.endsWith("/apply")) { apply(JSON.parse(String(init?.body))); return { count: 2 } }
+    return [record]
+  })
+  render(<MemoryRouter><PersonReview novelId="novel" onClose={vi.fn()} onChanged={vi.fn()} /></MemoryRouter>)
+  fireEvent.change(await screen.findByLabelText("校对记录"), {target: {value: "21"}})
+  const selectAll = await screen.findByLabelText("全选所有批次")
+  fireEvent.click(selectAll)
+  fireEvent.click(screen.getByRole("button", {name: "第 2 批"}))
+  expect(screen.getByLabelText(/青石剑.*AI 判断/)).toBeChecked()
+  expect(screen.getByRole("button", {name: "确认应用所选 2 条"})).toBeEnabled()
+  fireEvent.click(selectAll)
+  expect(screen.getByRole("button", {name: "确认应用所选 0 条"})).toBeDisabled()
+  fireEvent.click(screen.getByRole("button", {name: "一键应用全部 2 条建议"}))
+  await waitFor(() => expect(apply).toHaveBeenCalledExactlyOnceWith({names: ["玉佩", "青石剑"]}))
+  expect(await screen.findByText("已应用 2 条修正")).toBeInTheDocument()
+})

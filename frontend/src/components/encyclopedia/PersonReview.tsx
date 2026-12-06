@@ -179,7 +179,30 @@ export function PersonReview({ novelId, onClose, onChanged }: {
   const appliedNames = review?.status === "applied" ? review.selected ?? [] : []
   const visible = useMemo(() => review?.suggestions.filter((s) => (s.batch ?? 1) === batch)
     .sort((a, b) => Number(!!a.retained) - Number(!!b.retained)) ?? [], [review, batch])
-  const possible = visible.filter((s) => !s.retained).filter((s) => s.target !== "uncertain" && !appliedNames.includes(s.name)).map((s) => s.name) || []
+  const applied = new Set(appliedNames)
+  const possible = review?.suggestions.filter((s) => !applied.has(s.name) &&
+    (edits[s.name] || (!s.retained && s.target !== "uncertain"))).map((s) => s.name) ?? []
+  const checked = new Set(selection)
+  const selectedEligible = possible.filter((name) => checked.has(name))
+
+  async function applyResults(names: string[]) {
+    if (!review || !names.length) return
+    await run("正在应用…", async () => {
+      const targets = Object.fromEntries(names.filter((n) => edits[n]).map((n) => [n, edits[n]]))
+      const { count } = await apiFetch<{count: number}>(path + "/" + review.id + "/apply", {
+        method: "POST", body: JSON.stringify({ names, ...(Object.keys(targets).length ? { targets } : {}) }),
+      })
+      const selected = [...new Set([...appliedNames, ...names])]
+      show({ ...review, status: "applied", applied_count: selected.length, selected,
+        applied_targets: { ...review.applied_targets, ...targets } })
+      if (Object.keys(targets).length) setEdits((old) => {
+        const next = { ...old }
+        for (const name of Object.keys(targets)) delete next[name]
+        return next
+      })
+      onChanged(); setNotice(`已应用 ${count} 条修正`)
+    })
+  }
   const transitions = useMemo(() => {
     const totals = new Map<string, number>()
     const selected = new Set(review?.status === "applied" ? review.selected : [])
@@ -210,7 +233,7 @@ export function PersonReview({ novelId, onClose, onChanged }: {
   }, [review, batchCount])
   const changed = visible.filter((s) => !s.retained && s.target !== "uncertain" && s.target !== (s.source ?? "person"))
   const undecided = visible.filter((s) => s.target === "uncertain")
-  function chooseBatch(n: number) { setBatch(n); setSelection([]) }
+  function chooseBatch(n: number) { setBatch(n) }
   const interrupted = review ? (review.can_resume ? review : undefined) : records.find((r) => r.can_resume)
   async function launch(resume?: RecordInfo) {
     await run(resume ? "正在恢复原任务…" : "正在启动校对…", async () => {
@@ -310,6 +333,17 @@ export function PersonReview({ novelId, onClose, onChanged }: {
           <p className="text-sm">筛查 {review.scanned}{review.total !== undefined ? "/" + review.total : ""} 个名称，已复核 {review.reviewed ?? review.candidates} 个候选，已出结果 {review.suggestions.length} 条。</p>
           <p className="font-medium">已确认 {appliedNames.length} 条 · 已实际改类 {changedCount} 条</p>
           {transitions.length > 0 && <ul className="flex flex-wrap gap-3 text-sm">{transitions.map(([label, count]) => <li key={label}>{label}：{count} 条</li>)}</ul>}
+          {canApply && possible.length > 0 && <div className="flex flex-wrap items-center gap-3">
+            <Button disabled={!!busy} onClick={() => applyResults(possible)}>
+              一键应用全部 {possible.length} 条建议
+            </Button>
+            <label className="flex items-center gap-2 text-sm">
+              <input type="checkbox" disabled={!!busy} checked={selectedEligible.length === possible.length}
+                onChange={(e) => setSelection(e.target.checked ? possible : [])} />全选所有批次
+            </label>
+            <Button variant="outline" disabled={!!busy || !selectedEligible.length}
+              onClick={() => applyResults(selectedEligible)}>确认应用所选 {selectedEligible.length} 条</Button>
+          </div>}
           {review.id !== job?.review_id && <Usage data={review} />}
           {batchCount > 0 && <div className="max-h-44 overflow-auto rounded border">
             <table className="w-full text-left text-sm">
@@ -328,14 +362,10 @@ export function PersonReview({ novelId, onClose, onChanged }: {
           </div>}
           {review.meters && <Usage data={review.id === job?.review_id ? job : review} batch={batch} />}
           <p className="text-sm">本批已出结果 {visible.length} 条 · 建议改类 {changed.length} · 待判断 {undecided.length} · 保持原类 {visible.length - changed.length - undecided.length}</p>
-          {canApply && possible.length > 0 && <label className="flex items-center gap-2 text-sm">
-            <input type="checkbox" disabled={!!busy} checked={selection.length === possible.length}
-              onChange={(e) => setSelection(e.target.checked ? possible : [])} />全选本批可应用建议
-          </label>}
           {visible.map((s) => <div className="space-y-1 rounded border p-3" key={s.name}>
             <label className="flex items-center gap-2 font-medium">
-              {canApply && <input type="checkbox" disabled={!!busy || s.retained || s.target === "uncertain" || appliedNames.includes(s.name)}
-                checked={selection.includes(s.name) || appliedNames.includes(s.name)} onChange={(e) => setSelection((old) =>
+              {canApply && <input type="checkbox" disabled={!!busy || applied.has(s.name) || (!edits[s.name] && (s.retained || s.target === "uncertain"))}
+                checked={applied.has(s.name) || (checked.has(s.name) && !!(edits[s.name] || (!s.retained && s.target !== "uncertain")))} onChange={(e) => setSelection((old) =>
                   e.target.checked ? [...old, s.name] : old.filter((n) => n !== s.name))} />}
               {s.name} · {labels[s.source ?? "person"]} → {labels[s.target]}（{s.retained ? "保持原类" : "AI 判断"}）
               {review.selected?.includes(s.name) && <span className="text-xs">{review.status === "undone" ? "曾选中" : "已选用"}</span>}
@@ -369,13 +399,6 @@ export function PersonReview({ novelId, onClose, onChanged }: {
               {ev.text}
             </blockquote>)}
           </div>)}
-          {canApply && possible.length > 0 && <Button disabled={!!busy || !selection.length}
-            onClick={() => run("正在应用…", async () => {
-              const {count} = await apiFetch<{count: number}>(path + "/" + review.id + "/apply", {
-                method: "POST", body: JSON.stringify({ names: selection }) })
-              show({ ...review, status: "applied", applied_count: appliedNames.length + selection.length, selected: [...appliedNames, ...selection] }); onChanged()
-              setNotice(`已应用 ${count} 条修正`)
-            })}>确认应用所选 {selection.length} 条</Button>}
           {review.status === "applied" && <Button variant="outline" disabled={!!busy}
             onClick={() => run("正在撤销…", async () => {
               const {count} = await apiFetch<{count: number}>(path + "/" + review.id + "/undo", { method: "POST" })
