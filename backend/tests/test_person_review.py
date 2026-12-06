@@ -398,3 +398,104 @@ async def test_batch_plan_usage_and_live_manual_classification(api_client, monke
     assert [m["total"] for m in record["meters"]] == [240, 120]
     assert sum(m["usd"] for m in record["meters"]) == pytest.approx(0.00042)
     assert (await client.post(path + "/undo")).json() == {"count": 2}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interruption", ["stop", "failure", "legacy"])
+async def test_continue_remaining_groups_after_restart(
+    api_client, monkeypatch, interruption
+):
+    import asyncio
+
+    from src.infra.llm_client import LlmUsage
+    from src.services import person_review
+
+    client, db = api_client
+    await seed(db)
+    names = [f"玉石{i:02}" for i in range(69)]
+    await db.execute(
+        "UPDATE chapter_facts SET fact_json=?",
+        (json.dumps({"characters": [{"name": n} for n in names]}),),
+    )
+    await db.execute("UPDATE chapters SET content=?", ("、".join(names),))
+    await db.commit()
+    waiting, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def generate(**kw):
+        data = json.loads(kw["prompt"])
+        if isinstance(data, list):
+            sent = [e["name"] for e in data]
+            calls.append(("screen", sent))
+            return {"names": [n for n in sent if n in names[:10]]}, LlmUsage(
+                100, 20, 120
+            )
+        calls.append(("verify", list(data)))
+        if len(calls) == 3:
+            waiting.set()
+            await release.wait()
+            raise RuntimeError("cloud failure")
+        return {
+            "decisions": [
+                {"name": n, "target": "item", "reason": "原文依据", "evidence": [1]}
+                for n in data
+            ]
+        }, LlmUsage(100, 20, 120)
+
+    cloud = AsyncMock()
+    cloud.generate.side_effect = generate
+    monkeypatch.setattr(
+        person_reviews, "review_client", AsyncMock(return_value=("test", cloud))
+    )
+    body = {"provider": "test", "model": "model", "input_price": 1, "output_price": 2}
+    assert (await client.post(BASE + "/jobs", json=body)).status_code == 202
+    await asyncio.wait_for(waiting.wait(), 5)
+    job = person_review.jobs["review-book"]
+    path = f"{BASE}/{job.review_id}"
+    assert (await client.post(path + "/apply", json={"names": [names[0]]})).is_success
+    if interruption == "failure":
+        task = job.task
+        release.set()
+        await asyncio.wait_for(task, 5)
+    else:
+        assert (await client.post(f"{BASE}/jobs/{job.id}/stop")).is_success
+    del person_review.jobs["review-book"]  # software restart
+    if interruption == "legacy":
+        await db.execute(
+            "UPDATE person_reviews SET result=json_remove(result,'$.source_plan','$.endpoint_hash')"
+        )
+    else:
+        # An abrupt process exit need not have recorded a terminal status.
+        await db.execute(
+            "UPDATE person_reviews SET result=json_remove(result,'$.outcome')"
+        )
+    await db.commit()
+    assert (await client.get(BASE)).json()[0]["can_resume"]
+    saved = (await client.get(path)).json()
+    assert len(saved["suggestions"]) == 58 and saved["can_resume"]
+    resume = {**body, "resume_id": saved["id"], "input_price": 99}
+    assert (
+        await client.post(BASE + "/jobs", json={**resume, "model": "wrong"})
+    ).status_code == 409
+    original_text = (await db.execute_fetchall("SELECT content FROM chapters"))[0][0]
+    await db.execute("UPDATE chapters SET content='新章节'")
+    await db.commit()
+    assert (await client.post(BASE + "/jobs", json=resume)).status_code == 409
+    assert len(calls) == 3
+    await db.execute("UPDATE chapters SET content=?", (original_text,))
+    await db.commit()
+    response = await client.post(BASE + "/jobs", json=resume)
+    assert response.status_code == 202, response.text
+    assert response.json()["review_id"] == saved["id"]
+    await asyncio.wait_for(person_review.jobs["review-book"].task, 5)
+    assert calls[3:] == [("verify", names[8:10]), ("screen", names[60:])]
+    final = (await client.get(path)).json()
+    assert (final["scanned"], final["candidates"], final["reviewed"]) == (69, 10, 10)
+    assert final["rates"] == [1, 2]
+    assert [m["total"] for m in final["meters"]] == [360, 120]
+    assert final["selected"] == [names[0]] and final["applied_count"] == 1
+    assert sorted(s["name"] for s in final["suggestions"]) == names
+    assert not final["can_resume"] and final["outcome"] == "completed"
+    assert len((await client.get(BASE)).json()) == 1
+    assert (await client.post(BASE + "/jobs", json=resume)).status_code == 409
+    assert (await client.post(path + "/undo")).json() == {"count": 1}

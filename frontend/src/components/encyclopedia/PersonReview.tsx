@@ -9,6 +9,7 @@ import { novelPath } from "@/lib/novelPaths"
 
 const labels = { person: "人物", item: "物品", location: "地点", org: "组织", concept: "概念", species: "概念 · 种族", uncertain: "需要判断" }
 interface RecordInfo {
+  can_resume?: boolean
   id: number
   provider: string
   model: string
@@ -210,6 +211,20 @@ export function PersonReview({ novelId, onClose, onChanged }: {
   const changed = visible.filter((s) => !s.retained && s.target !== "uncertain" && s.target !== (s.source ?? "person"))
   const undecided = visible.filter((s) => s.target === "uncertain")
   function chooseBatch(n: number) { setBatch(n); setSelection([]) }
+  const interrupted = review ? (review.can_resume ? review : undefined) : records.find((r) => r.can_resume)
+  async function launch(resume?: RecordInfo) {
+    await run(resume ? "正在恢复原任务…" : "正在启动校对…", async () => {
+      const chosenModel = resume?.model ?? model.trim()
+      const started = await apiFetch<Job>(path + "/jobs", { method: "POST",
+        body: JSON.stringify({ provider, model: chosenModel, api_key: key.trim() || null,
+          ...(resume ? { resume_id: resume.id } : {
+            input_price: inputPrice ? Number(inputPrice) : null, output_price: outputPrice ? Number(outputPrice) : null,
+          }) }) })
+      localStorage.setItem(prefKey, provider + "\n" + chosenModel)
+      setJob(started); chooseBatch(started.batch || 1)
+      setEdits({}); setFollowJob(true); setReview(null); setSelection([]); setKey("")
+    })
+  }
   const preset = providers.find((p) => p.id === (provider === "saved" ? savedProvider : provider))
   return (
     <Dialog open onOpenChange={(open) => { if (!open) onClose() }}>
@@ -245,12 +260,11 @@ export function PersonReview({ novelId, onClose, onChanged }: {
               <label className="grid gap-1 text-sm">输出单价<Input type="number" min="0" step="any" placeholder="留空用内置价表" value={outputPrice} onChange={(e) => setOutputPrice(e.target.value)} /></label>
             </div>
           </details>
-          <Button disabled={!model.trim() || !provider || !!inputPrice !== !!outputPrice || Number(inputPrice) < 0 || Number(outputPrice) < 0} onClick={() => run("正在启动校对…", async () => {
-            localStorage.setItem(prefKey, provider + "\n" + model.trim())
-            const started = await apiFetch<Job>(path + "/jobs", { method: "POST",
-              body: JSON.stringify({ provider, model: model.trim(), api_key: key.trim() || null, input_price: inputPrice ? Number(inputPrice) : null, output_price: outputPrice ? Number(outputPrice) : null }) })
-            setJob(started); chooseBatch(1); setEdits({}); setFollowJob(true); setReview(null); setSelection([]); setKey("")
-          })}>开始校对</Button>
+          {interrupted && <Button disabled={!provider} onClick={() => launch(interrupted)}>
+            继续校对 #{interrupted.id}（{interrupted.model}）
+          </Button>}
+          <Button variant={interrupted ? "outline" : "default"} disabled={!model.trim() || !provider || !!inputPrice !== !!outputPrice || Number(inputPrice) < 0 || Number(outputPrice) < 0}
+            onClick={() => launch()}>{interrupted ? "重新开始校对" : "开始校对"}</Button>
         </fieldset>
         {job && <section className="grid gap-2 rounded border p-3">
           <div className="flex items-center justify-between gap-2">
@@ -287,7 +301,7 @@ export function PersonReview({ novelId, onClose, onChanged }: {
             if (id) void run("读取记录…", async () => show(await apiFetch<Review>(path + "/" + id)))
           }}>
             <option value="" disabled>选择记录</option>
-            {records.map((r) => <option key={r.id} value={r.id}>#{r.id} · {r.model} · {
+            {records.map((r) => <option key={r.id} value={r.id}>#{r.id} · {r.model} · {r.can_resume ? "可续跑 · " : ""}{
               r.status === "preview" ? "待确认" : r.status === "applied" ? "已应用" : "已撤销"
             }</option>)}
           </select>

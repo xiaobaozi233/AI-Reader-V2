@@ -65,3 +65,26 @@ it("waits for evidence review and explicit selection before applying; allows bat
   fireEvent.click(await screen.findByRole("button", { name: /撤销本次校对的全部修正/ }))
   await waitFor(() => expect(changed).toHaveBeenCalledTimes(3))
 })
+
+it("offers the saved checkpoint after reopening and continues the original record", async () => {
+  vi.mocked(fetchCloudProviders).mockResolvedValue({ providers: [
+    { id: "test", name: "云端", base_url: "https://example.org", default_model: "new-model" },
+  ] })
+  vi.mocked(fetchCloudConfig).mockResolvedValue({ provider: "", base_url: "", model: "", has_api_key: false, api_key_masked: "" })
+  const record = { id: 12, provider: "test", model: "original-model", status: "preview",
+    can_resume: true, applied_count: 0, scanned: 60, candidates: 10, reviewed: 8, suggestions: [] }
+  vi.mocked(apiFetch).mockImplementation(async (path) => {
+    if (path.endsWith("/jobs/current")) return null
+    if (path.endsWith("/plan")) return {total: 69, batches: 2}
+    if (path.endsWith("/jobs")) return {id: "attempt2", review_id: 12, batch: 1, batches: 2, status: "running",
+      steps: ["正在从已保存的进度继续校对"], total: 69, screened: 60, candidates: 10, reviewed: 8, checkpoints: 0}
+    if (path.endsWith("/12")) return record
+    return [record]
+  })
+  render(<MemoryRouter><PersonReview novelId="book" onClose={vi.fn()} onChanged={vi.fn()} /></MemoryRouter>)
+  fireEvent.click(await screen.findByRole("button", { name: /继续校对 #12/ }))
+  expect(await screen.findByText("校对中")).toBeInTheDocument()
+  expect(apiFetch).toHaveBeenCalledWith("/novels/book/person-reviews/jobs", {
+    method: "POST", body: JSON.stringify({provider: "test", model: "original-model", api_key: null, resume_id: 12}),
+  })
+})

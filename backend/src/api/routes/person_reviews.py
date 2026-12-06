@@ -24,6 +24,7 @@ router = APIRouter(
 class ReviewConfig(BaseModel):
     provider: str
     model: str = Field(min_length=1)
+    resume_id: int | None = Field(default=None, gt=0)
     api_key: SecretStr | None = None
     input_price: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     output_price: float | None = Field(default=None, ge=0, allow_inf_nan=False)
@@ -91,9 +92,22 @@ async def start(novel_id: str, body: ReviewConfig):
         (body.input_price, body.output_price) if body.input_price is not None else None
     )
     try:
+        resume = None
+        if body.resume_id:
+            resume = await person_review.load_resume(
+                novel_id, body.resume_id, provider, body.model
+            )
+            if (
+                resume.get("endpoint_hash")
+                and person_review.endpoint_fingerprint(client)
+                != resume["endpoint_hash"]
+            ):
+                raise ValueError("续跑请使用原任务的云端地址")
         return person_review.start_job(
-            novel_id, provider, body.model, client, rates
+            novel_id, provider, body.model, client, rates, resume
         ).snapshot()
+    except KeyError as exc:
+        raise HTTPException(404, "校对记录不存在") from exc
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
 
@@ -122,7 +136,11 @@ async def detail(novel_id: str, batch_id: int):
     if not rows:
         raise HTTPException(404, "校对记录不存在")
     row = dict(rows[0])
-    return {**json.loads(row.pop("result")), **row}
+    result = json.loads(row.pop("result"))
+    can_resume = person_review.resumable(result)
+    result.pop("source_plan", None)
+    result.pop("endpoint_hash", None)
+    return {**result, **row, "can_resume": can_resume}
 
 
 async def update(novel_id: str, batch_id: int, names=None, targets=None):

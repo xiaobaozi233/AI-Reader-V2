@@ -208,6 +208,7 @@ class ReviewJob:
             "meters": self.meters,
             "rates": self.rates,
             "price_source": self.price_source,
+            "cache_rate": self.cache_rate,
         }
 
     def snapshot(self):
@@ -218,7 +219,7 @@ class ReviewJob:
 jobs: dict[str, ReviewJob] = {}
 
 
-def start_job(novel_id, provider, model, client, rates=None):
+def start_job(novel_id, provider, model, client, rates=None, resume=None):
     previous = jobs.get(novel_id)
     if previous and previous.status in {"running", "stopping"}:
         raise ValueError("本书已有校对进行中")
@@ -228,9 +229,28 @@ def start_job(novel_id, provider, model, client, rates=None):
     job.price_source = "自填单价" if rates else "内置模型价表"
     job.cache_rate = rates[0] if rates else get_cache_pricing(model)
 
+    if resume:
+        job.review_id = resume["id"]
+        job.total = resume["total"]
+        job.batches = (job.total + 59) // 60
+        job.screened = resume["scanned"]
+        job.candidates = resume["candidates"]
+        job.reviewed = resume["reviewed"]
+        job.batch = len(resume["suggestions"]) // 60 + 1
+        job.meters = resume.get("meters", [])
+        job.rates = resume.get("rates", job.rates)
+        job.price_source = resume.get("price_source", job.price_source)
+        job.cache_rate = resume.get(
+            "cache_rate",
+            job.rates[0]
+            if job.rates and job.price_source == "自填单价"
+            else get_cache_pricing(model),
+        )
+        job.steps = ["正在从已保存的进度继续校对"]
+
     async def worker():
         try:
-            await scan(novel_id, provider, model, client, job)
+            await scan(novel_id, provider, model, client, job, resume)
             outcome = "completed"
             job.steps.append("全部词条校对完成")
         except asyncio.CancelledError:
@@ -321,12 +341,76 @@ async def sources_for_review(novel_id):
     return sources, groups, aliases
 
 
-async def scan(novel_id, provider, model, client, job=None):
+def endpoint_fingerprint(client):
+    url = getattr(client, "base_url", None)
+    return (
+        hashlib.sha256(url.rstrip("/").encode()).hexdigest()
+        if isinstance(url, str)
+        else None
+    )
+
+
+async def load_resume(novel_id, review_id, provider, model):
+    previous = jobs.get(novel_id)
+    if previous and previous.status in {"running", "stopping"}:
+        raise ValueError("本书已有校对进行中")
     async with database() as conn:
-        stamp = await revision(conn, novel_id)
-    sources, groups, aliases = await sources_for_review(novel_id)
+        rows = await conn.execute_fetchall(
+            "SELECT * FROM person_reviews WHERE novel_id=? AND id=?",
+            (novel_id, review_id),
+        )
+        if not rows:
+            raise KeyError(review_id)
+        row = rows[0]
+        result = json.loads(row["result"])
+        if (row["provider"], row["model"]) != (provider, model):
+            raise ValueError(
+                f"续跑请使用原供应商 {row['provider']} 和模型 {row['model']}"
+            )
+        if not resumable(result):
+            raise ValueError("该记录已完成或缺少可恢复的进度")
+        if row["revision"] != await revision(conn, novel_id, result["run_id"]):
+            raise ValueError("原文、分析结果或其他人工修正已变化，请重新开始校对")
+    if "source_plan" not in result:
+        # Older batch-aware versions saved one result for every finished name.
+        # Restore the original alphabetic order, including already applied names.
+        sources, groups, _ = await sources_for_review(novel_id)
+        for s in result["suggestions"]:
+            sources[s["name"]] = s["source"]
+            groups[s["name"]] = s.get("source_types", [s["source"]])
+        plan = {n: [sources[n], groups[n]] for n in sorted(sources)}
+        positions = {n: i // 60 + 1 for i, n in enumerate(plan)}
+        if len(plan) != result["total"] or any(
+            positions.get(s["name"]) != s.get("batch") for s in result["suggestions"]
+        ):
+            raise ValueError("旧记录无法还原原始批次，请重新开始校对")
+        result["source_plan"] = plan
+    if jobs.get(novel_id) is not previous:
+        raise ValueError("校对进度已更新，请刷新记录后重试")
+    return {**result, "id": review_id}
+
+
+def resumable(result):
+    return bool(
+        result.get("run_id")
+        and result.get("outcome") != "completed"
+        and len(result["suggestions"]) < result.get("total", 0)
+        and ("source_plan" in result or "meters" in result or not result["scanned"])
+    )
+
+
+async def scan(novel_id, provider, model, client, job=None, resume=None):
+    if resume:
+        plan = resume["source_plan"]
+        sources = {n: value[0] for n, value in plan.items()}
+        groups = {n: value[1] for n, value in plan.items()}
+        aliases = await build_alias_map(novel_id)
+    else:
+        async with database() as conn:
+            stamp = await revision(conn, novel_id)
+        sources, groups, aliases = await sources_for_review(novel_id)
     names = list(sources)
-    if job:
+    if job and not resume:
         job.total = len(names)
         job.batches = (len(names) + 59) // 60
         job.review_id = await save_preview(
@@ -337,6 +421,9 @@ async def scan(novel_id, provider, model, client, job=None):
             {
                 "run_id": job.id,
                 "total": job.total,
+                "source_plan": {n: [sources[n], groups[n]] for n in names},
+                "endpoint_hash": endpoint_fingerprint(client),
+                **job.accounting(),
                 "scanned": 0,
                 "candidates": 0,
                 "reviewed": 0,
@@ -344,63 +431,81 @@ async def scan(novel_id, provider, model, client, job=None):
             },
         )
     suggestions = []
-    candidate_count = 0
+    candidate_count = job.candidates if job else 0
+    saved_screened = job.screened if job else 0
+    finished = {s["name"]: s for s in resume["suggestions"]} if resume else {}
     for i in range(0, len(names), 60):
         batch = names[i : i + 60]
+        pending = [n for n in batch if n not in finished]
+        if not pending:
+            continue
         if job:
             job.batch = i // 60 + 1
             job.group = job.groups = 0
             job.stage = "名称初筛"
-            job.meters.append(
-                dict(
-                    input=0,
-                    output=0,
-                    total=0,
-                    usd=0.0,
-                    reported=0,
-                    missing=0,
-                    unpriced=0,
+            if len(job.meters) < job.batch:
+                job.meters.append(
+                    dict(
+                        input=0,
+                        output=0,
+                        total=0,
+                        usd=0.0,
+                        reported=0,
+                        missing=0,
+                        unpriced=0,
+                    )
                 )
+        if i < saved_screened:
+            # The screening checkpoint contains every non-candidate; the remaining
+            # names in this batch therefore only need evidence verification.
+            candidates = pending
+            done_in_group = sum(
+                n in finished and "source_types" in finished[n] for n in batch
             )
-            job.steps.append(
-                f"名称初筛 · 第 {i + 1}–{i + len(batch)} 个，共 {len(names)} 个"
-            )
-        reply = await ask(
-            client,
-            Candidates,
-            "初筛百科词条。按名称和当前类型，选出可能归错类的原名单词条。"
-            "person 人物、location 地点、item 物品、org 组织、concept 概念、species 种族。"
-            "不要改名或补充词条。允许空名单。",
-            [{"name": n, "type": sources[n]} for n in batch],
-            job,
-        )
-        candidates = [n for n in batch if n in reply.names or len(groups[n]) > 1]
-        candidate_count += len(candidates)
-        if job:
-            job.screened += len(batch)
-            job.candidates = candidate_count
-            job.steps.append(f"提取原文 · 本组 {len(candidates)} 个候选词条")
             job.stage = "提取原文"
-            job.groups = (len(candidates) + 7) // 8
-            cleared = [
-                {
-                    "name": n,
-                    "source": sources[n],
-                    "target": sources[n],
-                    "retained": True,
-                    "reason": "名称初筛通过",
-                    "evidence": [],
-                }
-                for n in batch
-                if n not in candidates
-            ]
-            await checkpoint(job, cleared)
+            job.groups = (done_in_group + len(candidates) + 7) // 8
+        else:
+            done_in_group = 0
+            if job:
+                job.steps.append(
+                    f"名称初筛 · 第 {i + 1}–{i + len(batch)} 个，共 {len(names)} 个"
+                )
+            reply = await ask(
+                client,
+                Candidates,
+                "初筛百科词条。按名称和当前类型，选出可能归错类的原名单词条。"
+                "person 人物、location 地点、item 物品、org 组织、concept 概念、species 种族。"
+                "不要改名或补充词条。允许空名单。",
+                [{"name": n, "type": sources[n]} for n in batch],
+                job,
+            )
+            candidates = [n for n in batch if n in reply.names or len(groups[n]) > 1]
+            candidate_count += len(candidates)
+            if job:
+                job.screened += len(batch)
+                job.candidates = candidate_count
+                job.steps.append(f"提取原文 · 本组 {len(candidates)} 个候选词条")
+                job.stage = "提取原文"
+                job.groups = (len(candidates) + 7) // 8
+                cleared = [
+                    {
+                        "name": n,
+                        "source": sources[n],
+                        "target": sources[n],
+                        "retained": True,
+                        "reason": "名称初筛通过",
+                        "evidence": [],
+                    }
+                    for n in batch
+                    if n not in candidates
+                ]
+                await checkpoint(job, cleared)
         excerpts = await find_evidence(novel_id, set(candidates), aliases)
         for j in range(0, len(candidates), 8):
             group = candidates[j : j + 8]
             if job:
                 job.stage = "原文复核"
-                job.group = j // 8 + 1
+                job.group = (done_in_group + j) // 8 + 1
                 job.steps.append("原文复核 · " + "、".join(group))
             verified = await verify_group(client, group, excerpts, sources, groups, job)
             if job:
@@ -501,10 +606,15 @@ async def verify_group(client, batch, excerpts, sources, groups, job=None):
 async def history(novel_id):
     async with database() as conn:
         rows = await conn.execute_fetchall(
-            "SELECT id,provider,model,status,applied_count FROM person_reviews WHERE novel_id=? ORDER BY id DESC",
+            """SELECT id,provider,model,status,applied_count,
+               (json_extract(result,'$.run_id') IS NOT NULL
+                AND coalesce(json_extract(result,'$.outcome'),'') != 'completed'
+                AND json_array_length(result,'$.suggestions') < json_extract(result,'$.total')
+                AND (json_type(result,'$.meters') IS NOT NULL OR json_extract(result,'$.scanned')=0)) AS can_resume
+               FROM person_reviews WHERE novel_id=? ORDER BY id DESC""",
             (novel_id,),
         )
-        return [dict(row) for row in rows]
+        return [{**dict(row), "can_resume": bool(row["can_resume"])} for row in rows]
 
 
 async def change(novel_id, batch_id, names=None, targets=None):
