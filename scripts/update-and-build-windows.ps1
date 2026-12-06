@@ -1,5 +1,5 @@
 # Run from the repository root's update-and-build-windows.cmd.
-param([switch]$BuildOnly)
+param([switch]$BuildOnly, [string]$TargetDir)
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -23,24 +23,32 @@ if (-not $BuildOnly) {
         Write-Host '[1/4] 更新个人 fork 的校对分支'
         $branch = 'codex/person-group-proofreading'
         $fork = 'https://github.com/xiaobaozi233/AI-Reader-V2.git'
-        $changes = Run git @('status', '--porcelain', '--untracked-files=no')
-        if ($changes) {
-            $changes | Out-Host
-            throw '有尚未提交的源码修改。请提交或暂存（git stash）后重试。'
-        }
         Run git @('fetch', '--no-tags', $fork, "refs/heads/$branch")
         $remoteCommit = Run git @('rev-parse', 'FETCH_HEAD')
-        Run git @('switch', $branch)
-        # Also reject local-only commits: ff-only alone accepts a local branch ahead of the fork.
+        $changes = Run git @('status', '--porcelain')
+        $currentBranch = Run git @('branch', '--show-current')
         & git merge-base --is-ancestor HEAD $remoteCommit
-        if ($LASTEXITCODE -ne 0) {
-            throw '本地分支有 fork 中没有的提交，请先同步自己的改动。'
+        $canFastForward = $LASTEXITCODE -eq 0
+        if (-not $changes -and $currentBranch -eq $branch -and $canFastForward) {
+            Run git @('merge', '--ff-only', $remoteCommit)
+            Run git @('log', '-1', '--oneline')
+            & $PSCommandPath -BuildOnly
+        } else {
+            Write-Host "保留本地工作目录，从 fork 提交 $remoteCommit 创建临时构建副本。"
+            $scratch = Join-Path ([IO.Path]::GetTempPath()) ("air-" + [guid]::NewGuid().ToString('N').Substring(0, 12))
+            $target = Join-Path $root 'frontend\src-tauri\target'
+            Run git @('worktree', 'add', '--detach', $scratch, $remoteCommit)
+            try {
+                & (Join-Path $scratch 'scripts\update-and-build-windows.ps1') -BuildOnly -TargetDir $target
+            } finally {
+                # The installer and Cargo cache live outside this disposable checkout.
+                Set-Location -LiteralPath $root
+                & git worktree remove --force $scratch
+                if ($LASTEXITCODE -ne 0) {
+                    Write-Warning "临时构建目录未能清理：$scratch"
+                }
+            }
         }
-        Run git @('merge', '--ff-only', $remoteCommit)
-        Run git @('log', '-1', '--oneline')
-
-        # Invoke the just-updated build recipe, including changes fetched on this run.
-        & $PSCommandPath -BuildOnly
     } finally {
         $buildLock.Dispose()
     }
@@ -85,7 +93,7 @@ if (-not (Test-Path -LiteralPath $placeholder)) {
 Run npm.cmd @('ci')
 
 Write-Host '[4/4] 构建 Windows x64 安装包'
-$env:CARGO_TARGET_DIR = Join-Path $frontend 'src-tauri\target'
+$env:CARGO_TARGET_DIR = if ($TargetDir) { $TargetDir } else { Join-Path $frontend 'src-tauri\target' }
 $started = [DateTime]::UtcNow
 Run (Join-Path $frontend 'node_modules\.bin\tauri.cmd') @('build', '--target', $triple, '--bundles', 'nsis')
 $bundle = Join-Path $env:CARGO_TARGET_DIR "$triple\release\bundle\nsis"
